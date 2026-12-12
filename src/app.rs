@@ -1,4 +1,6 @@
-use crate::static_analysis::{FileInfo, HashJob, StaticReport, build_lookup_links};
+use crate::static_analysis::{
+    FileInfo, HashJob, StaticReport, analyze_headers, build_lookup_links,
+};
 use std::io;
 use std::path::PathBuf;
 
@@ -101,6 +103,10 @@ impl WatchbinApp {
                         self.report.lookup_links = build_lookup_links(&outcome.hashes);
                         self.report.hashes = Some(outcome.hashes);
                         if let Some(path) = analyzed_path {
+                            match analyze_headers(&path) {
+                                Ok(headers) => self.report.headers = Some(headers),
+                                Err(error) => self.report.headers_error = Some(error),
+                            }
                             self.report.file_info =
                                 Some(FileInfo::from_path(path, outcome.bytes_processed));
                         }
@@ -258,6 +264,8 @@ mod tests {
             app.report().lookup_links[0].url,
             "https://www.virustotal.com/gui/file/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert!(app.report().headers.is_none());
+        assert!(app.report().headers_error.is_some());
         cleanup(&path);
     }
 

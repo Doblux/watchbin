@@ -143,10 +143,13 @@ mod tests {
     use super::url_preview;
 
     #[test]
-    fn url_preview_is_capped_at_24_chars() {
-        let preview = url_preview("https://www.virustotal.com/gui/file/abc");
-        assert_eq!(preview, "https://www.virustotal.…");
-        assert_eq!(preview.chars().count(), 24);
+    fn url_preview_is_capped_at_50_chars() {
+        let long_url = format!("https://www.virustotal.com/gui/file/{}", "a".repeat(80));
+        let preview = url_preview(&long_url);
+
+        assert_eq!(preview.chars().count(), 50);
+        assert!(preview.ends_with('…'));
+        assert!(long_url.starts_with(preview.trim_end_matches('…')));
         assert_eq!(url_preview("https://a.bc"), "https://a.bc");
     }
 }

@@ -1,6 +1,15 @@
+use crate::app::AnalysisState;
+use crate::static_analysis::{
+    CanaryStatus, Endianness, ExportTargetInfo, HeadersErrorKind, HeadersReport, NxStatus,
+    PieStatus, Protections, RelroStatus, SectionPermissions, StaticReport, SymbolStatus,
+};
 use eframe::egui;
 
-pub fn show(ui: &mut egui::Ui) {
+const SECTION_GAP: f32 = 10.0;
+const ROW_SPACING: f32 = 6.0;
+const CELL_PADDING: f32 = 4.0;
+
+pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, has_path: bool) {
     egui::ScrollArea::vertical()
         .id_salt("headers_scroll")
         .auto_shrink([false, true])
@@ -8,24 +17,643 @@ pub fn show(ui: &mut egui::Ui) {
             ui.heading("Cabeceras y estructura");
             ui.add_space(6.0);
 
-            egui::CollapsingHeader::new("Cabecera")
-                .default_open(true)
-                .show(ui, |ui| {
+            if let Some(headers) = &report.headers {
+                show_headers(ui, headers);
+            } else if let Some(error) = &report.headers_error {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("No se pudieron analizar las cabeceras: {error}"),
+                );
+                if error.kind == HeadersErrorKind::Format {
+                    ui.add_space(4.0);
                     ui.weak(
-                        "Módulo pendiente: formato, arquitectura y punto de entrada estarán disponibles próximamente.",
+                        "Se esperaba un binario ELF, PE, Mach-O, COFF o XCOFF con cabeceras válidas.",
                     );
-                });
-
-            egui::CollapsingHeader::new("Secciones").show(ui, |ui| {
-                ui.weak("Módulo pendiente: tabla de secciones disponible próximamente.");
-            });
-
-            egui::CollapsingHeader::new("Imports").show(ui, |ui| {
-                ui.weak("Módulo pendiente: listado de imports disponible próximamente.");
-            });
-
-            egui::CollapsingHeader::new("Exports").show(ui, |ui| {
-                ui.weak("Módulo pendiente: listado de exports disponible próximamente.");
-            });
+                }
+            } else {
+                match state {
+                    AnalysisState::Hashing => {
+                        ui.label("Analizando cabeceras...");
+                    }
+                    AnalysisState::Error(message) => {
+                        ui.colored_label(ui.visuals().error_fg_color, format!("Error: {message}"));
+                    }
+                    AnalysisState::Idle if has_path => {
+                        ui.label("Listo para analizar.");
+                    }
+                    AnalysisState::Idle => {
+                        ui.label("Seleccioná un binario para comenzar.");
+                    }
+                    AnalysisState::HashesReady => {
+                        ui.weak("Cabeceras no disponibles para este archivo.");
+                    }
+                }
+            }
         });
+}
+
+fn show_headers(ui: &mut egui::Ui, headers: &HeadersReport) {
+    for warning in &headers.warnings {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!("Advertencia: {warning}"),
+        );
+    }
+    if !headers.warnings.is_empty() {
+        ui.add_space(6.0);
+    }
+
+    egui::CollapsingHeader::new("Cabecera")
+        .default_open(true)
+        .show(ui, |ui| {
+            let widths = column_widths(ui.available_width(), 18.0, &[0.28, 0.72]);
+
+            egui::Grid::new("headers_info_grid")
+                .num_columns(2)
+                .spacing([18.0, ROW_SPACING])
+                .show(ui, |ui| {
+                    cell(ui, widths[0], egui::RichText::new("Formato").strong());
+                    cell(ui, widths[1], egui::RichText::new(headers.format.as_str()));
+                    ui.end_row();
+
+                    cell(ui, widths[0], egui::RichText::new("Arquitectura").strong());
+                    cell(
+                        ui,
+                        widths[1],
+                        egui::RichText::new(headers.architecture.as_str()),
+                    );
+                    ui.end_row();
+
+                    cell(ui, widths[0], egui::RichText::new("Clase").strong());
+                    cell(
+                        ui,
+                        widths[1],
+                        egui::RichText::new(if headers.is_64 { "64 bits" } else { "32 bits" }),
+                    );
+                    ui.end_row();
+
+                    cell(ui, widths[0], egui::RichText::new("Endianness").strong());
+                    cell(
+                        ui,
+                        widths[1],
+                        egui::RichText::new(endianness_label(headers.endianness)),
+                    );
+                    ui.end_row();
+
+                    cell(ui, widths[0], egui::RichText::new("Tipo").strong());
+                    cell(ui, widths[1], egui::RichText::new(headers.kind.as_str()));
+                    ui.end_row();
+
+                    cell(
+                        ui,
+                        widths[0],
+                        egui::RichText::new("Punto de entrada").strong(),
+                    );
+                    cell(
+                        ui,
+                        widths[1],
+                        egui::RichText::new(match headers.entry_point {
+                            Some(address) => format!("0x{address:x}"),
+                            None => String::from("—"),
+                        })
+                        .monospace(),
+                    );
+                    ui.end_row();
+
+                    if let Some(elf) = &headers.elf {
+                        if let Some(interpreter) = &elf.interpreter {
+                            cell(ui, widths[0], egui::RichText::new("Intérprete").strong());
+                            cell(
+                                ui,
+                                widths[1],
+                                egui::RichText::new(interpreter.as_str()).monospace(),
+                            )
+                            .on_hover_text(interpreter);
+                            ui.end_row();
+                        }
+
+                        if let Some(soname) = &elf.soname {
+                            cell(ui, widths[0], egui::RichText::new("SONAME").strong());
+                            cell(
+                                ui,
+                                widths[1],
+                                egui::RichText::new(soname.as_str()).monospace(),
+                            )
+                            .on_hover_text(soname);
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+
+    ui.add_space(SECTION_GAP);
+
+    egui::CollapsingHeader::new(format!("Secciones ({})", headers.sections.len())).show(ui, |ui| {
+        if headers.sections.is_empty() {
+            ui.weak("El binario no expone una tabla de secciones.");
+            return;
+        }
+
+        let widths = column_widths(ui.available_width(), 12.0, &[0.34, 0.26, 0.24, 0.16]);
+
+        egui::Grid::new("headers_sections_grid")
+            .num_columns(4)
+            .striped(true)
+            .spacing([12.0, ROW_SPACING])
+            .show(ui, |ui| {
+                cell(ui, widths[0], egui::RichText::new("Nombre").strong());
+                cell(ui, widths[1], egui::RichText::new("Dirección").strong());
+                cell(ui, widths[2], egui::RichText::new("Tamaño").strong());
+                cell(ui, widths[3], egui::RichText::new("Perm").strong());
+                ui.end_row();
+
+                for section in &headers.sections {
+                    let offset = match section.file_offset {
+                        Some(offset) => format!("0x{offset:x}"),
+                        None => String::from("—"),
+                    };
+                    let detail = format!(
+                        "Tipo: {}\nOffset: {}\nAlineación: 0x{:x}",
+                        section.kind, offset, section.align
+                    );
+
+                    cell(
+                        ui,
+                        widths[0],
+                        egui::RichText::new(section.name.as_str()).monospace(),
+                    )
+                    .on_hover_text(detail);
+
+                    let address = format!("0x{:x}", section.address);
+                    cell(
+                        ui,
+                        widths[1],
+                        egui::RichText::new(address.as_str()).monospace(),
+                    )
+                    .on_hover_text(&address);
+
+                    cell(
+                        ui,
+                        widths[2],
+                        egui::RichText::new(format!("{} bytes", section.size)).monospace(),
+                    );
+
+                    let (permissions, wx) = permissions_text(section.permissions);
+                    let text = egui::RichText::new(permissions).monospace();
+                    let text = if wx {
+                        text.color(ui.visuals().warn_fg_color).strong()
+                    } else {
+                        text
+                    };
+                    cell(ui, widths[3], text)
+                        .on_hover_text(permissions_tooltip(section.permissions));
+                    ui.end_row();
+                }
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    egui::CollapsingHeader::new(format!("Imports ({})", headers.imports.len())).show(ui, |ui| {
+        show_required_libraries(ui, headers);
+
+        if headers.imports.is_empty() {
+            ui.weak("Sin imports detectados.");
+            return;
+        }
+
+        let widths = column_widths(ui.available_width(), 18.0, &[0.36, 0.64]);
+
+        egui::Grid::new("headers_imports_grid")
+            .num_columns(2)
+            .striped(true)
+            .spacing([18.0, ROW_SPACING])
+            .show(ui, |ui| {
+                cell(ui, widths[0], egui::RichText::new("Origen").strong());
+                cell(ui, widths[1], egui::RichText::new("Símbolo").strong());
+                ui.end_row();
+
+                for import in &headers.imports {
+                    let origin = if !import.library.is_empty() {
+                        import.library.as_str()
+                    } else if let Some(version) = &import.version {
+                        version.as_str()
+                    } else {
+                        "—"
+                    };
+                    let origin_detail = match (import.library.is_empty(), &import.version) {
+                        (false, Some(version)) => {
+                            format!("Biblioteca: {}\nVersión: {version}", import.library)
+                        }
+                        (false, None) => format!("Biblioteca: {}", import.library),
+                        (true, Some(version)) => format!("Versión: {version}"),
+                        (true, None) => String::from("Origen no especificado"),
+                    };
+                    cell(ui, widths[0], egui::RichText::new(origin)).on_hover_text(origin_detail);
+
+                    let symbol = if import.weak {
+                        format!("{} (weak)", import.name)
+                    } else {
+                        import.name.clone()
+                    };
+                    let symbol_detail = if import.weak {
+                        format!("{}\nReferencia débil", import.name)
+                    } else {
+                        import.name.clone()
+                    };
+                    cell(ui, widths[1], egui::RichText::new(symbol).monospace())
+                        .on_hover_text(symbol_detail);
+                    ui.end_row();
+                }
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    egui::CollapsingHeader::new(format!("Exports ({})", headers.exports.len())).show(ui, |ui| {
+        if headers.exports.is_empty() {
+            ui.weak("Sin exports detectados.");
+            return;
+        }
+
+        let widths = column_widths(ui.available_width(), 18.0, &[0.58, 0.42]);
+
+        egui::Grid::new("headers_exports_grid")
+            .num_columns(2)
+            .striped(true)
+            .spacing([18.0, ROW_SPACING])
+            .show(ui, |ui| {
+                cell(ui, widths[0], egui::RichText::new("Nombre").strong());
+                cell(ui, widths[1], egui::RichText::new("Destino").strong());
+                ui.end_row();
+
+                for export in &headers.exports {
+                    let name = if export.weak {
+                        format!("{} (weak)", export.name)
+                    } else {
+                        export.name.clone()
+                    };
+                    let name_detail = if export.weak {
+                        format!("{}\nSímbolo débil", export.name)
+                    } else {
+                        export.name.clone()
+                    };
+                    cell(ui, widths[0], egui::RichText::new(name).monospace())
+                        .on_hover_text(name_detail);
+
+                    cell(
+                        ui,
+                        widths[1],
+                        egui::RichText::new(export_target_text(&export.target)).monospace(),
+                    )
+                    .on_hover_text(export_target_tooltip(&export.target));
+                    ui.end_row();
+                }
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+    show_protections(ui, &headers.protections);
+}
+
+fn show_protections(ui: &mut egui::Ui, protections: &Protections) {
+    egui::CollapsingHeader::new("Protecciones del binario")
+        .default_open(true)
+        .show(ui, |ui| {
+            let widths = column_widths(ui.available_width(), 18.0, &[0.30, 0.70]);
+
+            egui::Grid::new("headers_protections_grid")
+                .num_columns(2)
+                .striped(true)
+                .spacing([18.0, ROW_SPACING])
+                .show(ui, |ui| {
+                    protection_row(
+                        ui,
+                        &widths,
+                        "PIE / ASLR",
+                        pie_text(protections.pie),
+                        pie_tooltip(protections.pie),
+                    );
+                    protection_row(
+                        ui,
+                        &widths,
+                        "NX / DEP",
+                        nx_text(protections.nx),
+                        nx_tooltip(protections.nx),
+                    );
+                    protection_row(
+                        ui,
+                        &widths,
+                        "Stack Canary",
+                        canary_text(protections.stack_canary),
+                        canary_tooltip(protections.stack_canary),
+                    );
+                    protection_row(
+                        ui,
+                        &widths,
+                        "RELRO",
+                        relro_text(protections.relro),
+                        relro_tooltip(protections.relro),
+                    );
+                    protection_row(
+                        ui,
+                        &widths,
+                        "Símbolos",
+                        symbols_text(protections.symbols),
+                        symbols_tooltip(protections.symbols),
+                    );
+
+                    let (executable_text, executable_tooltip) = region_summary(
+                        &protections.executable_sections,
+                        &protections.executable_segments,
+                        "No se detectaron regiones ejecutables.",
+                    );
+                    protection_row(
+                        ui,
+                        &widths,
+                        "Regiones ejecutables (X)",
+                        &executable_text,
+                        &executable_tooltip,
+                    );
+
+                    let (wx_text, wx_tooltip) = region_summary(
+                        &protections.wx_sections,
+                        &protections.wx_segments,
+                        "No se detectaron regiones con escritura y ejecución simultáneas.",
+                    );
+                    let has_wx =
+                        !protections.wx_sections.is_empty() || !protections.wx_segments.is_empty();
+                    let wx_value = egui::RichText::new(wx_text);
+                    let wx_value = if has_wx {
+                        wx_value.color(ui.visuals().warn_fg_color).strong()
+                    } else {
+                        wx_value
+                    };
+                    cell(
+                        ui,
+                        widths[0],
+                        egui::RichText::new("Regiones WX / RWX").strong(),
+                    );
+                    cell(ui, widths[1], wx_value).on_hover_text(wx_tooltip);
+                    ui.end_row();
+                });
+        });
+}
+
+fn protection_row(ui: &mut egui::Ui, widths: &[f32], label: &str, value: &str, tooltip: &str) {
+    cell(ui, widths[0], egui::RichText::new(label).strong());
+    cell(ui, widths[1], egui::RichText::new(value)).on_hover_text(tooltip);
+    ui.end_row();
+}
+
+fn region_summary(
+    sections: &[String],
+    segments: &[String],
+    empty_tooltip: &str,
+) -> (String, String) {
+    if sections.is_empty() && segments.is_empty() {
+        return (String::from("Ninguna"), empty_tooltip.to_owned());
+    }
+
+    let mut details = Vec::new();
+    if !sections.is_empty() {
+        details.push(format!("Secciones: {}", sections.join(", ")));
+    }
+    if !segments.is_empty() {
+        details.push(format!("Segmentos: {}", segments.join(", ")));
+    }
+
+    let text = if sections.is_empty() {
+        count_label(segments.len(), "segmento", "segmentos")
+    } else if segments.is_empty() {
+        count_label(sections.len(), "sección", "secciones")
+    } else {
+        format!(
+            "{}, {}",
+            count_label(sections.len(), "sección", "secciones"),
+            count_label(segments.len(), "segmento", "segmentos")
+        )
+    };
+
+    (text, details.join("\n"))
+}
+
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn pie_text(status: PieStatus) -> &'static str {
+    match status {
+        PieStatus::Enabled => "Habilitado (PIE)",
+        PieStatus::Disabled => "Deshabilitado (no PIE)",
+        PieStatus::SharedLibrary => "No aplica (biblioteca compartida)",
+        PieStatus::NotApplicable => "No aplica",
+        PieStatus::Unknown => "Desconocido",
+    }
+}
+
+fn pie_tooltip(status: PieStatus) -> &'static str {
+    match status {
+        PieStatus::Enabled => "Ejecutable independiente de posición; puede cargarse con ASLR.",
+        PieStatus::Disabled => {
+            "Ejecutable de posición fija (sin PIE); no se aleatoriza su dirección base."
+        }
+        PieStatus::SharedLibrary => {
+            "Biblioteca compartida; PIE/ASLR se evalúa en el ejecutable que la carga."
+        }
+        PieStatus::NotApplicable => "El formato o tipo de archivo no admite PIE.",
+        PieStatus::Unknown => "No se pudo determinar a partir de las cabeceras.",
+    }
+}
+
+fn nx_text(status: NxStatus) -> &'static str {
+    match status {
+        NxStatus::Enabled => "Habilitado",
+        NxStatus::Disabled => "Pila ejecutable",
+        NxStatus::NotIndicated => "No indicado",
+        NxStatus::NotApplicable => "No aplica",
+        NxStatus::Unknown => "Desconocido",
+    }
+}
+
+fn nx_tooltip(status: NxStatus) -> &'static str {
+    match status {
+        NxStatus::Enabled => "El binario declara pila/datos no ejecutables (NX/DEP).",
+        NxStatus::Disabled => "El binario declara una pila ejecutable; revisá las regiones X/WX.",
+        NxStatus::NotIndicated => {
+            "El binario no declara NX/DEP; el sistema operativo puede aplicarlo igualmente."
+        }
+        NxStatus::NotApplicable => "El tipo de archivo no tiene pila ni datos cargados.",
+        NxStatus::Unknown => "No se pudo determinar a partir de las cabeceras.",
+    }
+}
+
+fn canary_text(status: CanaryStatus) -> &'static str {
+    match status {
+        CanaryStatus::Present => "Presente",
+        CanaryStatus::Absent => "No detectado",
+        CanaryStatus::Unknown => "Desconocido",
+    }
+}
+
+fn canary_tooltip(status: CanaryStatus) -> &'static str {
+    match status {
+        CanaryStatus::Present => {
+            "Se encontraron símbolos o imports de stack canary (por ejemplo __stack_chk_fail)."
+        }
+        CanaryStatus::Absent => {
+            "Se revisaron los símbolos/imports disponibles y no se encontraron indicios de stack canary."
+        }
+        CanaryStatus::Unknown => {
+            "No hay suficientes símbolos/imports para concluir si usa stack canary."
+        }
+    }
+}
+
+fn relro_text(status: RelroStatus) -> &'static str {
+    match status {
+        RelroStatus::Full => "Full RELRO",
+        RelroStatus::Partial => "Partial RELRO",
+        RelroStatus::None => "Sin RELRO",
+        RelroStatus::NotApplicable => "No aplica",
+        RelroStatus::Unknown => "Desconocido",
+    }
+}
+
+fn relro_tooltip(status: RelroStatus) -> &'static str {
+    match status {
+        RelroStatus::Full => "Full RELRO: PT_GNU_RELRO y enlace inmediato (BIND_NOW).",
+        RelroStatus::Partial => {
+            "Partial RELRO: PT_GNU_RELRO sin BIND_NOW; parte de la GOT queda escribible."
+        }
+        RelroStatus::None => "Sin PT_GNU_RELRO ni BIND_NOW.",
+        RelroStatus::NotApplicable => "No es un ELF dinámico con tabla dinámica.",
+        RelroStatus::Unknown => {
+            "No se pudo determinar a partir de la tabla dinámica o los segmentos."
+        }
+    }
+}
+
+fn symbols_text(status: SymbolStatus) -> &'static str {
+    match status {
+        SymbolStatus::Stripped => "Stripped (sin tabla de símbolos)",
+        SymbolStatus::NotStripped => "Símbolos presentes",
+        SymbolStatus::Unknown => "Desconocido",
+    }
+}
+
+fn symbols_tooltip(status: SymbolStatus) -> &'static str {
+    match status {
+        SymbolStatus::Stripped => "No se encontró tabla de símbolos; el binario está stripped.",
+        SymbolStatus::NotStripped => "El binario conserva tabla de símbolos.",
+        SymbolStatus::Unknown => "No se pudo determinar si conserva símbolos.",
+    }
+}
+
+fn show_required_libraries(ui: &mut egui::Ui, headers: &HeadersReport) {
+    let Some(elf) = &headers.elf else {
+        return;
+    };
+    if elf.needed_libraries.is_empty() {
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Bibliotecas requeridas:");
+        for library in &elf.needed_libraries {
+            ui.monospace(library);
+        }
+    });
+    ui.add_space(4.0);
+}
+
+fn permissions_text(permissions: Option<SectionPermissions>) -> (String, bool) {
+    match permissions {
+        Some(permissions) => (
+            format!(
+                "{}{}{}",
+                if permissions.read { 'R' } else { '-' },
+                if permissions.write { 'W' } else { '-' },
+                if permissions.execute { 'X' } else { '-' },
+            ),
+            permissions.is_wx(),
+        ),
+        None => (String::from("—"), false),
+    }
+}
+
+fn permissions_tooltip(permissions: Option<SectionPermissions>) -> String {
+    match permissions {
+        Some(permissions) if permissions.is_wx() => {
+            String::from("Escritura y ejecución simultáneas (WX)")
+        }
+        Some(_) => String::from("Permisos de la sección"),
+        None => String::from("El formato no expone permisos uniformes para esta sección."),
+    }
+}
+
+fn export_target_text(target: &ExportTargetInfo) -> String {
+    match target {
+        ExportTargetInfo::Address(address) => format!("0x{address:x}"),
+        ExportTargetInfo::Absolute(value) => format!("abs 0x{value:x}"),
+        ExportTargetInfo::Tls(offset) => format!("TLS 0x{offset:x}"),
+        ExportTargetInfo::TlvDescriptor(address) => format!("TLV 0x{address:x}"),
+        ExportTargetInfo::Resolver { resolver, .. } => format!("resolver 0x{resolver:x}"),
+        ExportTargetInfo::Reexport { library, name } if library.is_empty() => {
+            format!("→ {name}")
+        }
+        ExportTargetInfo::Reexport { library, name } => format!("→ {library}!{name}"),
+        ExportTargetInfo::Unknown => String::from("—"),
+    }
+}
+
+fn export_target_tooltip(target: &ExportTargetInfo) -> String {
+    match target {
+        ExportTargetInfo::Address(address) => format!("Dirección de exportación: 0x{address:x}"),
+        ExportTargetInfo::Absolute(value) => format!("Símbolo absoluto: 0x{value:x}"),
+        ExportTargetInfo::Tls(offset) => format!("Offset TLS: 0x{offset:x}"),
+        ExportTargetInfo::TlvDescriptor(address) => {
+            format!("Descriptor TLV: 0x{address:x}")
+        }
+        ExportTargetInfo::Resolver { resolver, stub } => match stub {
+            Some(stub) => format!("Resolver: 0x{resolver:x}\nStub: 0x{stub:x}"),
+            None => format!("Resolver: 0x{resolver:x}"),
+        },
+        ExportTargetInfo::Reexport { library, name } if library.is_empty() => {
+            format!("Reexportado desde una biblioteca externa: {name}")
+        }
+        ExportTargetInfo::Reexport { library, name } => {
+            format!("Reexportado desde {library}: {name}")
+        }
+        ExportTargetInfo::Unknown => String::from("Destino no expuesto por el formato."),
+    }
+}
+
+fn endianness_label(endianness: Endianness) -> &'static str {
+    match endianness {
+        Endianness::Little => "little-endian",
+        Endianness::Big => "big-endian",
+    }
+}
+
+fn column_widths(available: f32, spacing_x: f32, fractions: &[f32]) -> Vec<f32> {
+    let usable = (available - spacing_x * fractions.len() as f32).max(1.0);
+    fractions.iter().map(|fraction| usable * fraction).collect()
+}
+
+fn cell(ui: &mut egui::Ui, width: f32, text: egui::RichText) -> egui::Response {
+    let height = ui.text_style_height(&egui::TextStyle::Body) + CELL_PADDING;
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(width, height));
+            ui.add(egui::Label::new(text).truncate())
+        },
+    )
+    .inner
 }
