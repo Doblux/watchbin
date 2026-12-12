@@ -1,36 +1,39 @@
 use crate::app::AnalysisState;
-use crate::static_analysis::StaticReport;
-use eframe::egui;
+use crate::static_analysis::{LookupLink, StaticReport};
+use eframe::egui::{self, RichText};
+
+const SECTION_GAP: f32 = 18.0;
+const HEADING_GAP: f32 = 6.0;
+const BLOCK_GAP: f32 = 8.0;
+const URL_PREVIEW_CHARS: usize = 50;
 
 pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, has_path: bool) {
-    egui::ScrollArea::both()
+    egui::ScrollArea::vertical()
         .id_salt("summary_scroll")
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             if let AnalysisState::Error(message) = state {
                 ui.colored_label(ui.visuals().error_fg_color, format!("Error: {message}"));
-                ui.add_space(10.0);
+                ui.add_space(SECTION_GAP);
             }
 
             ui.heading("Información del archivo");
-            ui.add_space(4.0);
+            ui.add_space(HEADING_GAP);
             if let Some(info) = &report.file_info {
-                egui::Grid::new("file_info_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.strong("Nombre:");
-                        ui.monospace(&info.name);
-                        ui.end_row();
+                ui.add(egui::Label::new(RichText::new(&info.name).strong()).truncate())
+                    .on_hover_text(&info.name);
 
-                        ui.strong("Ruta:");
-                        ui.monospace(info.path.display().to_string());
-                        ui.end_row();
+                let path = info.path.display().to_string();
+                ui.add(
+                    egui::Label::new(RichText::new(&path).monospace().weak()).truncate(),
+                )
+                .on_hover_text(path);
 
-                        ui.strong("Tamaño:");
-                        ui.monospace(format!("{} bytes", info.size_bytes));
-                        ui.end_row();
-                    });
+                ui.add_space(BLOCK_GAP);
+                ui.horizontal(|ui| {
+                    ui.strong("Tamaño:");
+                    ui.monospace(format!("{} bytes", info.size_bytes));
+                });
             } else if matches!(state, AnalysisState::Hashing) {
                 ui.label("Analizando archivo...");
             } else if has_path {
@@ -39,33 +42,42 @@ pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, has
                 ui.label("Seleccioná un binario para comenzar.");
             }
 
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
+            section_break(ui);
 
             ui.heading("Hashes");
-            ui.add_space(4.0);
+            ui.add_space(HEADING_GAP);
             if let Some(hashes) = &report.hashes {
-                egui::Grid::new("hashes_grid")
-                    .num_columns(3)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        hash_row(ui, "SHA-256:", &hashes.sha256);
-                        hash_row(ui, "SHA-1:", &hashes.sha1);
-                        hash_row(ui, "MD5:", &hashes.md5);
-                    });
+                hash_block(ui, "SHA-256:", &hashes.sha256);
+                ui.add_space(BLOCK_GAP);
+                hash_block(ui, "SHA-1:", &hashes.sha1);
+                ui.add_space(BLOCK_GAP);
+                hash_block(ui, "MD5:", &hashes.md5);
             } else if matches!(state, AnalysisState::Hashing) {
                 ui.label("Calculando hashes...");
             } else {
                 ui.label("Sin hashes calculados todavía.");
             }
 
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
+            section_break(ui);
+
+            ui.heading("Consultas externas");
+            ui.add_space(HEADING_GAP);
+            if !report.lookup_links.is_empty() {
+                for link in &report.lookup_links {
+                    lookup_link_row(ui, link);
+                }
+            } else if matches!(state, AnalysisState::Hashing) {
+                ui.label("Generando enlaces cuando finalicen los hashes...");
+            } else if report.hashes.is_some() {
+                ui.weak("No se pudieron generar enlaces válidos con los hashes disponibles.");
+            } else {
+                ui.weak("Los enlaces de consulta estarán disponibles tras calcular los hashes.");
+            }
+
+            section_break(ui);
 
             ui.heading("Hallazgos e indicadores");
-            ui.add_space(4.0);
+            ui.add_space(HEADING_GAP);
             if report.findings.is_empty() {
                 ui.weak("Pendiente: los hallazgos e indicadores se mostrarán acá cuando se implementen los analizadores.");
             } else {
@@ -76,11 +88,65 @@ pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, has
         });
 }
 
-fn hash_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.strong(label);
-    ui.monospace(value);
-    if ui.button("Copiar").clicked() {
-        ui.ctx().copy_text(value.to_owned());
+fn section_break(ui: &mut egui::Ui) {
+    ui.add_space(SECTION_GAP);
+    ui.separator();
+    ui.add_space(HEADING_GAP);
+}
+
+fn hash_block(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.strong(label);
+        if ui.small_button("Copiar").clicked() {
+            ui.ctx().copy_text(value.to_owned());
+        }
+    });
+    ui.add(egui::Label::new(RichText::new(value).monospace()).truncate())
+        .on_hover_text(value);
+}
+
+fn lookup_link_row(ui: &mut egui::Ui, link: &LookupLink) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        ui.strong(link.platform).on_hover_text(link.description);
+        ui.weak(link.hash_kind);
+
+        let link_color = ui.visuals().hyperlink_color;
+        ui.hyperlink_to(
+            RichText::new(url_preview(&link.url))
+                .color(link_color)
+                .underline(),
+            &link.url,
+        )
+        .on_hover_text(&link.url);
+
+        if ui.small_button("Copiar").clicked() {
+            ui.ctx().copy_text(link.url.clone());
+        }
+    });
+}
+
+/// Recorta la URL para mostrarla en una fila sin perder el enlace completo.
+fn url_preview(url: &str) -> String {
+    if url.chars().count() <= URL_PREVIEW_CHARS {
+        return url.to_owned();
     }
-    ui.end_row();
+
+    let mut preview: String = url.chars().take(URL_PREVIEW_CHARS - 1).collect();
+    preview.push('…');
+    preview
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_preview;
+
+    #[test]
+    fn url_preview_is_capped_at_24_chars() {
+        let preview = url_preview("https://www.virustotal.com/gui/file/abc");
+        assert_eq!(preview, "https://www.virustotal.…");
+        assert_eq!(preview.chars().count(), 24);
+        assert_eq!(url_preview("https://a.bc"), "https://a.bc");
+    }
 }

@@ -1,9 +1,9 @@
 use eframe::egui;
 
 pub fn show(ui: &mut egui::Ui) {
-    egui::ScrollArea::both()
+    egui::ScrollArea::vertical()
         .id_salt("entropy_scroll")
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.heading("Entropía");
             ui.add_space(6.0);

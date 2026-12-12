@@ -1,9 +1,9 @@
 use eframe::egui;
 
 pub fn show(ui: &mut egui::Ui) {
-    egui::ScrollArea::both()
+    egui::ScrollArea::vertical()
         .id_salt("headers_scroll")
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.heading("Cabeceras y estructura");
             ui.add_space(6.0);

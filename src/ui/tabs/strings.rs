@@ -6,9 +6,9 @@ pub fn show(ui: &mut egui::Ui, report: &StaticReport, ui_state: &mut UiState) {
     ui.heading("Strings");
     ui.add_space(6.0);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Filtro:");
-        ui.text_edit_singleline(&mut ui_state.strings_filter);
+        ui.add(egui::TextEdit::singleline(&mut ui_state.strings_filter).desired_width(220.0));
 
         ui.add_space(8.0);
         ui.label("Largo mínimo:");
@@ -52,7 +52,8 @@ pub fn show(ui: &mut egui::Ui, report: &StaticReport, ui_state: &mut UiState) {
         .auto_shrink([false, false])
         .show_rows(ui, row_height, filtered.len(), |ui, row_range| {
             for entry in &filtered[row_range] {
-                ui.monospace(*entry);
+                ui.add(egui::Label::new(egui::RichText::new(*entry).monospace()).truncate())
+                    .on_hover_text(*entry);
             }
         });
 }

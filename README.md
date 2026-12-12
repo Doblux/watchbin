@@ -12,8 +12,9 @@ Aplicación de escritorio en Rust (`eframe`/`egui`) para inspeccionar y analizar
   - `SHA-1`
   - `MD5`
   - Conteo exacto de bytes procesados (`FileInfo`).
+- Generación pura y offline de enlaces de consulta por hash (`lookup_links`) para VirusTotal, MalwareBazaar, Hybrid Analysis, MetaDefender Cloud y MalShare.
 - Cancelación cooperativa (`Arc<AtomicBool>`) al editar/cambiar el archivo o reiniciar un análisis.
-- Interfaz modular con barra superior, barra de estado, escalado proporcional y copia al portapapeles de cada hash.
+- Interfaz modular con barra superior, barra de estado, layout adaptable al tamaño de la ventana, copia al portapapeles de hashes/enlaces e hipervínculos clicables en `egui`.
 
 **Placeholders / pendientes:**
 - **Información extendida de archivo** (`src/static_analysis/file_info.rs`): detección por magic bytes y formato (PE/ELF/Mach-O).
@@ -29,6 +30,7 @@ Aplicación de escritorio en Rust (`eframe`/`egui`) para inspeccionar y analizar
 - `src/static_analysis/`:
   - `hash.rs`: cálculo multihilo y cancelable de hashes criptográficos (`HashJob`, `FileHashes`, `HashOutcome`).
   - `file_info.rs`: metadatos básicos del archivo (`FileInfo`).
+  - `lookup_links.rs`: generación pura y validada de enlaces externos de consulta por hash (`LookupLink`, `build_lookup_links`).
   - `report.rs`: reporte acumulativo (`StaticReport`).
 - `src/ui/`: capas de presentación (`WatchbinGui`, `UiState`, `top_bar`, `status_bar` y pestañas en `tabs/`).
 
