@@ -45,9 +45,9 @@ pub fn show_active(
 ) {
     match ui_state.active_tab {
         Tab::Summary => summary::show(ui, state, report, has_path),
-        Tab::Headers => headers::show(ui, state, report, has_path),
+        Tab::Headers => headers::show(ui, state, report, ui_state, has_path),
         Tab::Strings => strings::show(ui, report, ui_state),
-        Tab::Entropy => entropy::show(ui),
+        Tab::Entropy => entropy::show(ui, state, report, ui_state, has_path),
         Tab::Dynamic => dynamic::show(ui),
     }
 }

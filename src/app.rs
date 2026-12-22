@@ -1,8 +1,10 @@
 use crate::static_analysis::{
-    FileInfo, HashJob, StaticReport, analyze_headers, build_lookup_links,
+    EntropyConfig, EntropyEvent, EntropyJob, FileInfo, HashJob, HeadersConfig, HeadersEvent,
+    HeadersJob, HeadersTable, HeadersTableState, HeadersTables, StaticReport, StringsConfig,
+    StringsEvent, StringsJob, build_lookup_links,
 };
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Estado del ciclo de análisis en la aplicación.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -23,6 +25,11 @@ pub struct WatchbinApp {
     state: AnalysisState,
     report: StaticReport,
     job: Option<HashJob>,
+    headers_job: Option<HeadersJob>,
+    strings_job: Option<StringsJob>,
+    entropy_job: Option<EntropyJob>,
+    headers_config: HeadersConfig,
+    generation: u64,
 }
 
 impl WatchbinApp {
@@ -36,6 +43,9 @@ impl WatchbinApp {
 
     pub fn is_busy(&self) -> bool {
         matches!(self.state, AnalysisState::Hashing)
+            || self.headers_job.is_some()
+            || self.strings_job.is_some()
+            || self.entropy_job.is_some()
     }
 
     pub fn path_text(&self) -> &str {
@@ -77,8 +87,11 @@ impl WatchbinApp {
 
         match HashJob::spawn(&path) {
             Ok(job) => {
-                self.active_path = Some(path);
                 self.job = Some(job);
+                self.spawn_headers_job(&path);
+                self.spawn_strings_job(&path);
+                self.spawn_entropy_job(&path);
+                self.active_path = Some(path);
                 self.state = AnalysisState::Hashing;
             }
             Err(error) => {
@@ -89,6 +102,14 @@ impl WatchbinApp {
 
     /// Avanza el trabajo en curso sin bloquear. Devuelve `true` mientras siga pendiente.
     pub fn poll(&mut self) -> bool {
+        let hash_pending = self.poll_hash_job();
+        let headers_pending = self.poll_headers_job();
+        let strings_pending = self.poll_strings_job();
+        let entropy_pending = self.poll_entropy_job();
+        hash_pending || headers_pending || strings_pending || entropy_pending
+    }
+
+    fn poll_hash_job(&mut self) -> bool {
         let Some(job) = &self.job else {
             return false;
         };
@@ -97,16 +118,11 @@ impl WatchbinApp {
             None => true,
             Some(result) => {
                 self.job = None;
-                let analyzed_path = self.active_path.take();
                 match result {
                     Ok(outcome) => {
                         self.report.lookup_links = build_lookup_links(&outcome.hashes);
                         self.report.hashes = Some(outcome.hashes);
-                        if let Some(path) = analyzed_path {
-                            match analyze_headers(&path) {
-                                Ok(headers) => self.report.headers = Some(headers),
-                                Err(error) => self.report.headers_error = Some(error),
-                            }
+                        if let Some(path) = self.active_path.clone() {
                             self.report.file_info =
                                 Some(FileInfo::from_path(path, outcome.bytes_processed));
                         }
@@ -115,6 +131,163 @@ impl WatchbinApp {
                     Err(error) => {
                         self.state =
                             AnalysisState::Error(format!("Error al calcular hashes: {error}"));
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn spawn_headers_job(&mut self, path: &Path) {
+        // Un pedido nuevo reemplaza al anterior; dropearlo cancela su hilo.
+        self.headers_job = None;
+        self.report.headers_progress = None;
+        self.report.headers_error = None;
+        match HeadersJob::spawn(path, self.headers_config.clone(), self.generation) {
+            Ok(job) => self.headers_job = Some(job),
+            Err(error) => self.report.headers_error = Some(error),
+        }
+    }
+
+    fn poll_headers_job(&mut self) -> bool {
+        let Some(job) = self.headers_job.as_mut() else {
+            return false;
+        };
+
+        let event = job.poll();
+        let generation = job.generation();
+
+        match event {
+            None => true,
+            Some(HeadersEvent::Progress(progress)) => {
+                self.report.headers_progress = Some(progress);
+                true
+            }
+            Some(HeadersEvent::Finished(result)) => {
+                self.headers_job = None;
+                self.report.headers_progress = None;
+                // Un resultado de una generación vieja ya no representa la ruta actual.
+                if generation == self.generation {
+                    match result {
+                        Ok(headers) => {
+                            self.report.headers_tables = HeadersTables {
+                                sections: table_state(true, headers.sections_truncated),
+                                imports: table_state(
+                                    self.headers_config.include_imports,
+                                    headers.imports_truncated,
+                                ),
+                                exports: table_state(
+                                    self.headers_config.include_exports,
+                                    headers.exports_truncated,
+                                ),
+                            };
+                            self.report.headers = Some(headers);
+                        }
+                        Err(error) => self.report.headers_error = Some(error),
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Carga o amplía una tabla de cabeceras del archivo actual, en segundo plano.
+    pub fn load_headers_table(&mut self, table: HeadersTable) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+
+        match table {
+            HeadersTable::Sections => {
+                self.headers_config.max_sections =
+                    self.headers_config.max_sections.saturating_mul(2);
+            }
+            HeadersTable::Imports => {
+                if self.headers_config.include_imports {
+                    self.headers_config.max_imports =
+                        self.headers_config.max_imports.saturating_mul(2);
+                } else {
+                    self.headers_config.include_imports = true;
+                }
+            }
+            HeadersTable::Exports => {
+                if self.headers_config.include_exports {
+                    self.headers_config.max_exports =
+                        self.headers_config.max_exports.saturating_mul(2);
+                } else {
+                    self.headers_config.include_exports = true;
+                }
+            }
+        }
+
+        self.spawn_headers_job(&path);
+    }
+
+    fn spawn_strings_job(&mut self, path: &Path) {
+        match StringsJob::spawn(path, StringsConfig::default(), self.generation) {
+            Ok(job) => self.strings_job = Some(job),
+            Err(error) => self.report.strings_error = Some(error),
+        }
+    }
+
+    fn spawn_entropy_job(&mut self, path: &Path) {
+        match EntropyJob::spawn(path, EntropyConfig::default(), self.generation) {
+            Ok(job) => self.entropy_job = Some(job),
+            Err(error) => self.report.entropy_error = Some(error),
+        }
+    }
+
+    fn poll_entropy_job(&mut self) -> bool {
+        let Some(job) = self.entropy_job.as_mut() else {
+            return false;
+        };
+
+        let event = job.poll();
+        let generation = job.generation();
+
+        match event {
+            None => true,
+            Some(EntropyEvent::Progress(progress)) => {
+                self.report.entropy_progress = Some(progress);
+                true
+            }
+            Some(EntropyEvent::Finished(result)) => {
+                self.entropy_job = None;
+                self.report.entropy_progress = None;
+                // Un resultado de una generación vieja ya no representa la ruta actual.
+                if generation == self.generation {
+                    match result {
+                        Ok(entropy) => self.report.entropy = Some(entropy),
+                        Err(error) => self.report.entropy_error = Some(error),
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn poll_strings_job(&mut self) -> bool {
+        let Some(job) = self.strings_job.as_mut() else {
+            return false;
+        };
+
+        let event = job.poll();
+        let generation = job.generation();
+
+        match event {
+            None => true,
+            Some(StringsEvent::Progress(progress)) => {
+                self.report.strings_progress = Some(progress);
+                true
+            }
+            Some(StringsEvent::Finished(result)) => {
+                self.strings_job = None;
+                self.report.strings_progress = None;
+                // Un resultado de una generación vieja ya no representa la ruta actual.
+                if generation == self.generation {
+                    match result {
+                        Ok(strings) => self.report.strings = Some(strings),
+                        Err(error) => self.report.strings_error = Some(error),
                     }
                 }
                 false
@@ -132,11 +305,27 @@ impl WatchbinApp {
     }
 
     fn reset_analysis(&mut self) {
-        // Dropear el `HashJob` activa su bandera cooperativa de cancelación.
+        // Dropear los jobs activos activa sus banderas cooperativas de cancelación.
         self.job = None;
+        self.headers_job = None;
+        self.strings_job = None;
+        self.entropy_job = None;
         self.active_path = None;
         self.report = StaticReport::default();
+        self.headers_config = HeadersConfig::default();
         self.state = AnalysisState::Idle;
+        // Invalida cualquier resultado que todavía esté en vuelo.
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+fn table_state(requested: bool, truncated: bool) -> HeadersTableState {
+    if !requested {
+        HeadersTableState::NotRequested
+    } else if truncated {
+        HeadersTableState::Partial
+    } else {
+        HeadersTableState::Complete
     }
 }
 
@@ -266,6 +455,8 @@ mod tests {
         );
         assert!(app.report().headers.is_none());
         assert!(app.report().headers_error.is_some());
+        assert!(app.report().entropy.is_some());
+        assert!(app.report().entropy_error.is_none());
         cleanup(&path);
     }
 
@@ -299,6 +490,176 @@ mod tests {
         );
         assert!(!app.is_busy());
         assert!(!app.poll());
+    }
+
+    #[test]
+    fn headers_result_is_stored_for_matching_generation() {
+        let path = std::env::current_exe().unwrap();
+        let mut app = WatchbinApp {
+            generation: 3,
+            headers_job: Some(
+                HeadersJob::spawn(&path, HeadersConfig::default(), 3)
+                    .expect("debería abrir el ejecutable de test"),
+            ),
+            ..WatchbinApp::default()
+        };
+
+        wait_for_completion(&mut app);
+
+        assert!(app.report().headers.is_some());
+        assert!(app.report().headers_progress.is_none());
+        assert!(app.headers_job.is_none());
+    }
+
+    #[test]
+    fn stale_headers_generation_is_discarded() {
+        let path = std::env::current_exe().unwrap();
+        let mut app = WatchbinApp {
+            generation: 10,
+            headers_job: Some(
+                HeadersJob::spawn(&path, HeadersConfig::default(), 9)
+                    .expect("debería abrir el ejecutable de test"),
+            ),
+            ..WatchbinApp::default()
+        };
+
+        wait_for_completion(&mut app);
+
+        assert!(app.report().headers.is_none());
+        assert!(app.report().headers_error.is_none());
+        assert!(app.report().headers_progress.is_none());
+        assert!(app.headers_job.is_none());
+    }
+
+    #[test]
+    fn on_demand_imports_request_spawns_job_and_applies_result() {
+        let path = std::env::current_exe().unwrap();
+        let mut app = WatchbinApp {
+            generation: 5,
+            active_path: Some(path),
+            ..WatchbinApp::default()
+        };
+
+        app.load_headers_table(HeadersTable::Imports);
+
+        assert!(app.headers_job.is_some());
+        wait_for_completion(&mut app);
+
+        assert!(app.report().headers.is_some());
+        assert_ne!(
+            app.report().headers_tables.imports,
+            HeadersTableState::NotRequested
+        );
+        assert!(app.headers_job.is_none());
+    }
+
+    #[test]
+    fn strings_result_is_stored_for_matching_generation() {
+        let path =
+            std::env::temp_dir().join(format!("watchbin-app-strings-{}.tmp", std::process::id()));
+        std::fs::write(&path, b"hello world desde un archivo").unwrap();
+
+        let mut app = WatchbinApp {
+            generation: 3,
+            strings_job: Some(
+                StringsJob::spawn(&path, StringsConfig::default(), 3)
+                    .expect("debería abrir el archivo"),
+            ),
+            ..WatchbinApp::default()
+        };
+
+        wait_for_completion(&mut app);
+
+        let strings = app
+            .report()
+            .strings
+            .as_ref()
+            .expect("debería guardarse el resultado vigente");
+        assert!(
+            strings
+                .findings
+                .iter()
+                .any(|entry| entry.text.contains("hello world"))
+        );
+        assert!(app.strings_job.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn stale_strings_generation_is_discarded() {
+        let path = std::env::temp_dir().join(format!(
+            "watchbin-app-strings-stale-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"hello world desde un archivo").unwrap();
+
+        let mut app = WatchbinApp {
+            generation: 10,
+            strings_job: Some(
+                StringsJob::spawn(&path, StringsConfig::default(), 9)
+                    .expect("debería abrir el archivo"),
+            ),
+            ..WatchbinApp::default()
+        };
+
+        wait_for_completion(&mut app);
+
+        assert!(app.report().strings.is_none());
+        assert!(app.report().strings_error.is_none());
+        assert!(app.strings_job.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn entropy_result_is_stored_for_matching_generation() {
+        let path =
+            std::env::temp_dir().join(format!("watchbin-app-entropy-{}.tmp", std::process::id()));
+        std::fs::write(&path, [0u8; 8192]).unwrap();
+
+        let mut app = WatchbinApp {
+            generation: 3,
+            entropy_job: Some(
+                EntropyJob::spawn(&path, EntropyConfig::default(), 3)
+                    .expect("debería abrir el archivo"),
+            ),
+            ..WatchbinApp::default()
+        };
+
+        wait_for_completion(&mut app);
+
+        let entropy = app
+            .report()
+            .entropy
+            .as_ref()
+            .expect("debería guardarse el resultado vigente");
+        assert_eq!(entropy.bytes_scanned, 8192);
+        assert!(app.entropy_job.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn stale_entropy_generation_is_discarded() {
+        let path = std::env::temp_dir().join(format!(
+            "watchbin-app-entropy-stale-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&path, [0u8; 8192]).unwrap();
+
+        let mut app = WatchbinApp {
+            generation: 10,
+            entropy_job: Some(
+                EntropyJob::spawn(&path, EntropyConfig::default(), 9)
+                    .expect("debería abrir el archivo"),
+            ),
+            ..WatchbinApp::default()
+        };
+
+        wait_for_completion(&mut app);
+
+        assert!(app.report().entropy.is_none());
+        assert!(app.report().entropy_error.is_none());
+        assert!(app.entropy_job.is_none());
+        cleanup(&path);
     }
 
     #[cfg(unix)]

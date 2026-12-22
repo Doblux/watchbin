@@ -10,6 +10,10 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 
 /// Orden de bytes del binario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,12 +35,54 @@ pub struct HeadersReport {
     pub sections: Vec<SectionInfo>,
     pub imports: Vec<ImportInfo>,
     pub exports: Vec<ExportInfo>,
+    /// Conteo total de secciones, aunque el vector esté acotado.
+    pub total_sections: usize,
+    /// Conteo total de imports; `None` si la tabla no se solicitó.
+    pub total_imports: Option<usize>,
+    /// Conteo total de exports; `None` si la tabla no se solicitó.
+    pub total_exports: Option<usize>,
+    pub sections_truncated: bool,
+    pub imports_truncated: bool,
+    pub exports_truncated: bool,
+    /// Verdadero si alguna tabla quedó incompleta por los topes.
+    pub truncated: bool,
     /// Protecciones detectables a partir de cabeceras, secciones y símbolos.
     pub protections: Protections,
     /// Metadatos adicionales disponibles solo para ELF.
     pub elf: Option<ElfMetadata>,
     /// Fallos parciales que no impidieron generar el reporte.
     pub warnings: Vec<String>,
+}
+
+/// Topes y alcance de un análisis de cabeceras.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadersConfig {
+    pub max_sections: usize,
+    pub max_imports: usize,
+    pub max_exports: usize,
+    /// El pase base automático los deja apagados para no parsear tablas pesadas.
+    pub include_imports: bool,
+    pub include_exports: bool,
+}
+
+impl Default for HeadersConfig {
+    fn default() -> Self {
+        Self {
+            max_sections: 1024,
+            max_imports: 1024,
+            max_exports: 1024,
+            include_imports: false,
+            include_exports: false,
+        }
+    }
+}
+
+/// Tabla pesada que puede cargarse o ampliarse bajo demanda.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadersTable {
+    Sections,
+    Imports,
+    Exports,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +238,8 @@ pub struct HeadersError {
 pub enum HeadersErrorKind {
     Io,
     Format,
+    Cancelled,
+    WorkerStopped,
 }
 
 impl HeadersError {
@@ -208,6 +256,20 @@ impl HeadersError {
             detail: error.to_string(),
         }
     }
+
+    fn cancelled() -> Self {
+        Self {
+            kind: HeadersErrorKind::Cancelled,
+            detail: String::from("análisis cancelado"),
+        }
+    }
+
+    fn worker_stopped() -> Self {
+        Self {
+            kind: HeadersErrorKind::WorkerStopped,
+            detail: String::from("el hilo de cabeceras terminó sin resultado"),
+        }
+    }
 }
 
 impl fmt::Display for HeadersError {
@@ -221,19 +283,156 @@ impl fmt::Display for HeadersError {
                     self.detail
                 )
             }
+            HeadersErrorKind::Cancelled => write!(f, "análisis cancelado"),
+            HeadersErrorKind::WorkerStopped => {
+                write!(f, "el hilo de cabeceras terminó sin resultado")
+            }
         }
     }
 }
 
 impl std::error::Error for HeadersError {}
 
+/// Etapa del análisis de cabeceras reportada como progreso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadersStage {
+    Opened,
+    Sections,
+    Imports,
+    Exports,
+    Metadata,
+}
+
+/// Progreso acotado del análisis de cabeceras.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadersProgress {
+    pub stage: HeadersStage,
+    pub sections: usize,
+    pub imports: usize,
+    pub exports: usize,
+}
+
+/// Eventos que el hilo de cabeceras envía a la UI.
+// El evento se envía una vez por trabajo; boxear el reporte solo agregaría indirección.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadersEvent {
+    Progress(HeadersProgress),
+    Finished(Result<HeadersReport, HeadersError>),
+}
+
+/// Trabajo de análisis de cabeceras en un hilo aparte.
+pub struct HeadersJob {
+    cancelled: Arc<AtomicBool>,
+    generation: u64,
+    receiver: Receiver<HeadersEvent>,
+    finished: bool,
+}
+
+impl HeadersJob {
+    /// Valida el archivo y lanza el análisis en un hilo aparte.
+    pub fn spawn(
+        path: &Path,
+        config: HeadersConfig,
+        generation: u64,
+    ) -> Result<Self, HeadersError> {
+        let file = File::open(path).map_err(HeadersError::io)?;
+        let metadata = file.metadata().map_err(HeadersError::io)?;
+        if !metadata.is_file() {
+            return Err(HeadersError::io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "la ruta no es un archivo regular",
+            )));
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (sender, receiver) = mpsc::channel();
+
+        thread::spawn(move || {
+            let result = analyze_opened(file, &config, &worker_cancelled, &mut |progress| {
+                sender.send(HeadersEvent::Progress(progress)).is_ok()
+            });
+            let event = match result {
+                Ok(report) => HeadersEvent::Finished(Ok(report)),
+                // Cancelado o receptor cerrado: no hay a quién avisar.
+                Err(error) if error.kind == HeadersErrorKind::Cancelled => return,
+                Err(error) => HeadersEvent::Finished(Err(error)),
+            };
+            let _ = sender.send(event);
+        });
+
+        Ok(Self {
+            cancelled,
+            generation,
+            receiver,
+            finished: false,
+        })
+    }
+
+    /// Generación con la que se lanzó el trabajo; permite descartar resultados viejos.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Señala al hilo de cabeceras que se detenga cooperativamente.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Consulta el próximo evento sin bloquear.
+    pub fn poll(&mut self) -> Option<HeadersEvent> {
+        if self.finished {
+            return None;
+        }
+        match self.receiver.try_recv() {
+            Ok(event) => {
+                if matches!(event, HeadersEvent::Finished(_)) {
+                    self.finished = true;
+                }
+                Some(event)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+                if self.cancelled.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(HeadersEvent::Finished(Err(HeadersError::worker_stopped())))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HeadersJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Lee formato, arquitectura, entrada, secciones, imports y exports.
 /// El parser accede a las estructuras bajo demanda mediante `ReadCache`,
 /// sin cargar el archivo completo en memoria.
-pub fn analyze_headers(path: &Path) -> Result<HeadersReport, HeadersError> {
-    let file = File::open(path).map_err(HeadersError::io)?;
+fn analyze_opened(
+    file: File,
+    config: &HeadersConfig,
+    cancelled: &AtomicBool,
+    on_progress: &mut impl FnMut(HeadersProgress) -> bool,
+) -> Result<HeadersReport, HeadersError> {
     let cache = object::read::ReadCache::new(file);
     let object = object::File::parse(&cache).map_err(HeadersError::format)?;
+
+    ensure_not_cancelled(cancelled)?;
+    emit_progress(
+        on_progress,
+        HeadersProgress {
+            stage: HeadersStage::Opened,
+            sections: 0,
+            imports: 0,
+            exports: 0,
+        },
+    )?;
 
     let macho_segments: Vec<(u64, u64, SectionPermissions)> = object
         .segments()
@@ -252,33 +451,35 @@ pub fn analyze_headers(path: &Path) -> Result<HeadersReport, HeadersError> {
         .collect();
 
     let mut unnamed_sections = 0usize;
-    let sections = object
-        .sections()
-        .map(|section| {
-            let name = match section.name_bytes() {
-                Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                Err(_) => {
-                    unnamed_sections += 1;
-                    String::from("—")
-                }
-            };
-            let file_offset = section.file_range().map(|(offset, _)| offset);
-
-            SectionInfo {
-                name,
-                kind: section_kind_label(section.kind()),
-                address: section.address(),
-                size: section.size(),
-                file_offset,
-                align: section.align(),
-                permissions: section_permissions(
-                    section.flags(),
-                    section.address(),
-                    &macho_segments,
-                ),
+    let mut sections = Vec::new();
+    let mut total_sections = 0usize;
+    for section in object.sections() {
+        ensure_not_cancelled(cancelled)?;
+        total_sections = total_sections.saturating_add(1);
+        if sections.len() >= config.max_sections {
+            continue;
+        }
+        let name = match section.name_bytes() {
+            Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Err(_) => {
+                unnamed_sections += 1;
+                String::from("—")
             }
-        })
-        .collect();
+        };
+        let file_offset = section.file_range().map(|(offset, _)| offset);
+
+        sections.push(SectionInfo {
+            name,
+            kind: section_kind_label(section.kind()),
+            address: section.address(),
+            size: section.size(),
+            file_offset,
+            align: section.align(),
+            permissions: section_permissions(section.flags(), section.address(), &macho_segments),
+        });
+    }
+
+    let sections_truncated = total_sections > sections.len();
 
     let entry = object.entry();
     let mut report = HeadersReport {
@@ -291,6 +492,13 @@ pub fn analyze_headers(path: &Path) -> Result<HeadersReport, HeadersError> {
         sections,
         imports: Vec::new(),
         exports: Vec::new(),
+        total_sections,
+        total_imports: None,
+        total_exports: None,
+        sections_truncated,
+        imports_truncated: false,
+        exports_truncated: false,
+        truncated: sections_truncated,
         protections: Protections::default(),
         elf: None,
         warnings: Vec::new(),
@@ -301,62 +509,146 @@ pub fn analyze_headers(path: &Path) -> Result<HeadersReport, HeadersError> {
             "{unnamed_sections} secciones tienen nombres ilegibles."
         ));
     }
+    if sections_truncated {
+        report.warnings.push(format!(
+            "Secciones truncadas: {} de {} (max_sections = {}).",
+            report.sections.len(),
+            total_sections,
+            config.max_sections
+        ));
+    }
 
     report
         .sections
         .sort_unstable_by(|a, b| a.address.cmp(&b.address).then_with(|| a.name.cmp(&b.name)));
 
-    match object.imports() {
-        Ok(imports) => {
-            let mut skipped = 0usize;
-            for import in imports {
-                match import {
-                    Ok(import) => report.imports.push(ImportInfo {
-                        library: String::from_utf8_lossy(import.library()).into_owned(),
-                        name: name_or_ordinal(import.name()),
-                        version: import_version(import.flags()),
-                        weak: import.is_weak(),
-                    }),
-                    Err(_) => skipped += 1,
+    emit_progress(
+        on_progress,
+        HeadersProgress {
+            stage: HeadersStage::Sections,
+            sections: report.sections.len(),
+            imports: 0,
+            exports: 0,
+        },
+    )?;
+
+    if config.include_imports {
+        match object.imports() {
+            Ok(imports) => {
+                let mut total = 0usize;
+                let mut skipped = 0usize;
+                let mut capped = false;
+                for import in imports {
+                    ensure_not_cancelled(cancelled)?;
+                    total = total.saturating_add(1);
+                    if report.imports.len() >= config.max_imports {
+                        capped = true;
+                        continue;
+                    }
+                    match import {
+                        Ok(import) => report.imports.push(ImportInfo {
+                            library: String::from_utf8_lossy(import.library()).into_owned(),
+                            name: name_or_ordinal(import.name()),
+                            version: import_version(import.flags()),
+                            weak: import.is_weak(),
+                        }),
+                        Err(_) => skipped += 1,
+                    }
+                }
+                if skipped > 0 {
+                    report
+                        .warnings
+                        .push(format!("Se omitieron {skipped} imports ilegibles."));
+                }
+                report.total_imports = Some(total);
+                report.imports.sort_unstable();
+                report.imports.dedup();
+                report.imports_truncated = capped;
+                if capped {
+                    report.warnings.push(format!(
+                        "Imports truncados: {} de {} (max_imports = {}).",
+                        report.imports.len(),
+                        total,
+                        config.max_imports
+                    ));
                 }
             }
-            if skipped > 0 {
+            Err(error) => {
+                report.imports_truncated = true;
                 report
                     .warnings
-                    .push(format!("Se omitieron {skipped} imports ilegibles."));
+                    .push(format!("No se pudieron leer los imports: {error}"));
             }
-            report.imports.sort_unstable();
-            report.imports.dedup();
         }
-        Err(error) => report
-            .warnings
-            .push(format!("No se pudieron leer los imports: {error}")),
+
+        emit_progress(
+            on_progress,
+            HeadersProgress {
+                stage: HeadersStage::Imports,
+                sections: report.sections.len(),
+                imports: report.imports.len(),
+                exports: 0,
+            },
+        )?;
     }
 
-    match object.exports() {
-        Ok(exports) => {
-            let mut skipped = 0usize;
-            for export in exports {
-                match export {
-                    Ok(export) => report.exports.push(ExportInfo {
-                        name: name_or_ordinal(export.name()),
-                        target: export_target(export.target()),
-                        weak: export.is_weak(),
-                    }),
-                    Err(_) => skipped += 1,
+    if config.include_exports {
+        match object.exports() {
+            Ok(exports) => {
+                let mut total = 0usize;
+                let mut skipped = 0usize;
+                let mut capped = false;
+                for export in exports {
+                    ensure_not_cancelled(cancelled)?;
+                    total = total.saturating_add(1);
+                    if report.exports.len() >= config.max_exports {
+                        capped = true;
+                        continue;
+                    }
+                    match export {
+                        Ok(export) => report.exports.push(ExportInfo {
+                            name: name_or_ordinal(export.name()),
+                            target: export_target(export.target()),
+                            weak: export.is_weak(),
+                        }),
+                        Err(_) => skipped += 1,
+                    }
+                }
+                if skipped > 0 {
+                    report
+                        .warnings
+                        .push(format!("Se omitieron {skipped} exports ilegibles."));
+                }
+                report.total_exports = Some(total);
+                report.exports.sort_unstable();
+                report.exports.dedup();
+                report.exports_truncated = capped;
+                if capped {
+                    report.warnings.push(format!(
+                        "Exports truncados: {} de {} (max_exports = {}).",
+                        report.exports.len(),
+                        total,
+                        config.max_exports
+                    ));
                 }
             }
-            if skipped > 0 {
+            Err(error) => {
+                report.exports_truncated = true;
                 report
                     .warnings
-                    .push(format!("Se omitieron {skipped} exports ilegibles."));
+                    .push(format!("No se pudieron leer los exports: {error}"));
             }
-            report.exports.sort_unstable();
-            report.exports.dedup();
         }
-        Err(error) => report
-            .warnings
-            .push(format!("No se pudieron leer los exports: {error}")),
+
+        emit_progress(
+            on_progress,
+            HeadersProgress {
+                stage: HeadersStage::Exports,
+                sections: report.sections.len(),
+                imports: report.imports.len(),
+                exports: report.exports.len(),
+            },
+        )?;
     }
 
     let protections =
@@ -367,7 +659,39 @@ pub fn analyze_headers(path: &Path) -> Result<HeadersReport, HeadersError> {
         report.elf = Some(metadata);
     }
 
+    report.truncated =
+        report.sections_truncated || report.imports_truncated || report.exports_truncated;
+
+    emit_progress(
+        on_progress,
+        HeadersProgress {
+            stage: HeadersStage::Metadata,
+            sections: report.sections.len(),
+            imports: report.imports.len(),
+            exports: report.exports.len(),
+        },
+    )?;
+
     Ok(report)
+}
+
+fn ensure_not_cancelled(cancelled: &AtomicBool) -> Result<(), HeadersError> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(HeadersError::cancelled())
+    } else {
+        Ok(())
+    }
+}
+
+fn emit_progress(
+    on_progress: &mut impl FnMut(HeadersProgress) -> bool,
+    progress: HeadersProgress,
+) -> Result<(), HeadersError> {
+    if on_progress(progress) {
+        Ok(())
+    } else {
+        Err(HeadersError::cancelled())
+    }
 }
 
 fn section_permissions(
@@ -888,6 +1212,11 @@ fn section_kind_label(kind: SectionKind) -> &'static str {
     }
 }
 
+// ========================================================================================================================
+// ========================================================================================================================
+// ========================================================================================================================
+// ========================================================================================================================
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,10 +1232,55 @@ mod tests {
         path
     }
 
+    fn analyze_path(path: &std::path::Path) -> Result<HeadersReport, HeadersError> {
+        analyze_path_with(path, &HeadersConfig::default())
+    }
+
+    fn analyze_path_with(
+        path: &std::path::Path,
+        config: &HeadersConfig,
+    ) -> Result<HeadersReport, HeadersError> {
+        let file = File::open(path).map_err(HeadersError::io)?;
+        let cancelled = AtomicBool::new(false);
+        analyze_opened(file, config, &cancelled, &mut |_| true)
+    }
+
+    /// COFF mínimo con `section_count` cabeceras de sección y sin datos.
+    fn synthetic_coff(section_count: u16) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&0x8664u16.to_le_bytes()); // machine x86-64
+        data.extend_from_slice(&section_count.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+        data.extend_from_slice(&0u32.to_le_bytes()); // pointer to symbols
+        data.extend_from_slice(&0u32.to_le_bytes()); // number of symbols
+        data.extend_from_slice(&0u16.to_le_bytes()); // optional header size
+        data.extend_from_slice(&0u16.to_le_bytes()); // characteristics
+
+        for index in 0..section_count {
+            let name = format!(".s{index}");
+            let mut short_name = [0u8; 8];
+            let bytes = name.as_bytes();
+            let len = bytes.len().min(short_name.len());
+            short_name[..len].copy_from_slice(&bytes[..len]);
+            data.extend_from_slice(&short_name);
+            data.extend_from_slice(&0u32.to_le_bytes()); // virtual size
+            data.extend_from_slice(&(u32::from(index) * 0x1000).to_le_bytes()); // address
+            data.extend_from_slice(&0u32.to_le_bytes()); // raw size
+            data.extend_from_slice(&0u32.to_le_bytes()); // raw pointer
+            data.extend_from_slice(&0u32.to_le_bytes()); // relocations pointer
+            data.extend_from_slice(&0u32.to_le_bytes()); // line numbers pointer
+            data.extend_from_slice(&0u16.to_le_bytes()); // relocations count
+            data.extend_from_slice(&0u16.to_le_bytes()); // line numbers count
+            data.extend_from_slice(&0x6000_0020u32.to_le_bytes()); // code | read | exec
+        }
+
+        data
+    }
+
     #[test]
     fn analyzes_the_current_executable() {
         let path = std::env::current_exe().unwrap();
-        let report = analyze_headers(&path).expect("el binario de test debería ser analizable");
+        let report = analyze_path(&path).expect("el binario de test debería ser analizable");
 
         assert!(!report.format.is_empty());
         assert!(!report.architecture.is_empty());
@@ -934,6 +1308,66 @@ mod tests {
             );
             assert!(!report.protections.executable_segments.is_empty());
         }
+    }
+
+    #[test]
+    fn base_scope_does_not_request_imports_or_exports() {
+        let path = std::env::current_exe().unwrap();
+        let report = analyze_path(&path).expect("el binario de test debería ser analizable");
+
+        assert!(report.imports.is_empty());
+        assert!(report.exports.is_empty());
+        assert_eq!(report.total_imports, None);
+        assert_eq!(report.total_exports, None);
+        assert!(!report.imports_truncated);
+        assert!(!report.exports_truncated);
+        assert!(report.total_sections >= report.sections.len());
+    }
+
+    #[test]
+    fn large_synthetic_coff_respects_max_sections() {
+        let data = synthetic_coff(2000);
+        let path = temp_file("coff-capped", &data);
+        let config = HeadersConfig {
+            max_sections: 8,
+            ..HeadersConfig::default()
+        };
+
+        let report =
+            analyze_path_with(&path, &config).expect("el COFF sintético debería analizarse");
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(report.total_sections, 2000);
+        assert_eq!(report.sections.len(), 8);
+        assert!(report.sections_truncated);
+        assert!(report.truncated);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Secciones truncadas"))
+        );
+    }
+
+    #[test]
+    fn import_and_export_tables_respect_caps() {
+        let path = std::env::current_exe().unwrap();
+        let config = HeadersConfig {
+            max_imports: 1,
+            max_exports: 1,
+            include_imports: true,
+            include_exports: true,
+            ..HeadersConfig::default()
+        };
+
+        let report =
+            analyze_path_with(&path, &config).expect("el binario de test debería ser analizable");
+
+        assert!(report.imports.len() <= 1);
+        assert!(report.exports.len() <= 1);
+        assert!(report.total_imports.is_some());
+        assert!(report.total_exports.is_some());
+        assert!(report.total_sections >= report.sections.len());
     }
 
     #[test]
@@ -1152,9 +1586,59 @@ mod tests {
     }
 
     #[test]
+    fn job_exposes_generation_and_cancels_on_drop() {
+        let path = std::env::current_exe().unwrap();
+        let job = HeadersJob::spawn(&path, HeadersConfig::default(), 7)
+            .expect("el ejecutable de test debería abrir");
+        assert_eq!(job.generation(), 7);
+
+        let flag = Arc::clone(&job.cancelled);
+        drop(job);
+        assert!(flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn job_emits_progress_and_final_result() {
+        let path = std::env::current_exe().unwrap();
+        let mut job = HeadersJob::spawn(&path, HeadersConfig::default(), 1)
+            .expect("el ejecutable de test debería abrir");
+
+        let mut stages = Vec::new();
+        let mut finished = None;
+        for _ in 0..400 {
+            match job.poll() {
+                Some(HeadersEvent::Progress(progress)) => stages.push(progress.stage),
+                Some(HeadersEvent::Finished(result)) => {
+                    finished = Some(result);
+                    break;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+
+        let report = finished
+            .expect("debería llegar el evento final")
+            .expect("debería analizar el ejecutable de test");
+        assert!(!report.sections.is_empty());
+        assert!(stages.contains(&HeadersStage::Sections));
+    }
+
+    #[test]
+    fn job_rejects_missing_file_and_directory() {
+        let missing = std::env::temp_dir().join(format!(
+            "watchbin-headers-job-missing-{}.tmp",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+
+        assert!(HeadersJob::spawn(&missing, HeadersConfig::default(), 0).is_err());
+        assert!(HeadersJob::spawn(&std::env::temp_dir(), HeadersConfig::default(), 0).is_err());
+    }
+
+    #[test]
     fn rejects_plain_text_as_unsupported() {
         let path = temp_file("text", b"esto no es un binario");
-        let error = analyze_headers(&path).unwrap_err();
+        let error = analyze_path(&path).unwrap_err();
 
         assert_eq!(error.kind, HeadersErrorKind::Format);
         assert!(!error.detail.is_empty());
@@ -1169,7 +1653,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
 
-        let error = analyze_headers(&path).unwrap_err();
+        let error = analyze_path(&path).unwrap_err();
 
         assert_eq!(error.kind, HeadersErrorKind::Io);
     }
@@ -1177,7 +1661,7 @@ mod tests {
     #[test]
     fn rejects_truncated_elf_without_panicking() {
         let path = temp_file("truncated", b"\x7fELF\x02\x01\x01");
-        let error = analyze_headers(&path).unwrap_err();
+        let error = analyze_path(&path).unwrap_err();
 
         assert_eq!(error.kind, HeadersErrorKind::Format);
         let _ = std::fs::remove_file(path);

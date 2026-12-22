@@ -5,6 +5,7 @@ mod tabs;
 mod top_bar;
 
 use crate::app::WatchbinApp;
+use crate::static_analysis::HeadersTable;
 use eframe::egui;
 use std::time::Duration;
 use tabs::Tab;
@@ -19,6 +20,9 @@ pub struct UiState {
     pub active_tab: Tab,
     pub strings_filter: String,
     pub strings_min_len: usize,
+    pub entropy_only_high: bool,
+    /// Pedido de carga/ampliación de una tabla de cabeceras; lo aplica `app.rs`.
+    pub headers_request: Option<HeadersTable>,
 }
 
 impl Default for UiState {
@@ -27,6 +31,8 @@ impl Default for UiState {
             active_tab: Tab::Summary,
             strings_filter: String::new(),
             strings_min_len: 4,
+            entropy_only_high: false,
+            headers_request: None,
         }
     }
 }
@@ -62,6 +68,11 @@ impl eframe::App for WatchbinGui {
                 &mut self.ui_state,
                 self.app.has_path(),
             );
+
+            if let Some(table) = self.ui_state.headers_request.take() {
+                self.app.load_headers_table(table);
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
         });
     }
 }

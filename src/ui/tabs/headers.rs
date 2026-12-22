@@ -1,15 +1,24 @@
 use crate::app::AnalysisState;
 use crate::static_analysis::{
-    CanaryStatus, Endianness, ExportTargetInfo, HeadersErrorKind, HeadersReport, NxStatus,
-    PieStatus, Protections, RelroStatus, SectionPermissions, StaticReport, SymbolStatus,
+    CanaryStatus, Endianness, ExportTargetInfo, HeadersErrorKind, HeadersReport, HeadersStage,
+    HeadersTable, HeadersTableState, NxStatus, PieStatus, Protections, RelroStatus,
+    SectionPermissions, StaticReport, SymbolStatus,
 };
+use crate::ui::UiState;
 use eframe::egui;
 
 const SECTION_GAP: f32 = 10.0;
 const ROW_SPACING: f32 = 6.0;
 const CELL_PADDING: f32 = 4.0;
+const TABLE_MAX_HEIGHT: f32 = 260.0;
 
-pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, has_path: bool) {
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &AnalysisState,
+    report: &StaticReport,
+    ui_state: &mut UiState,
+    has_path: bool,
+) {
     egui::ScrollArea::vertical()
         .id_salt("headers_scroll")
         .auto_shrink([false, true])
@@ -17,8 +26,16 @@ pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, has
             ui.heading("Cabeceras y estructura");
             ui.add_space(6.0);
 
-            if let Some(headers) = &report.headers {
-                show_headers(ui, headers);
+            if report.headers.is_some() {
+                show_headers(ui, report, ui_state);
+            } else if let Some(progress) = &report.headers_progress {
+                ui.label(format!(
+                    "Analizando cabeceras… {} · {} secciones · {} imports · {} exports",
+                    headers_stage_label(progress.stage),
+                    progress.sections,
+                    progress.imports,
+                    progress.exports
+                ));
             } else if let Some(error) = &report.headers_error {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
@@ -52,7 +69,21 @@ pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, has
         });
 }
 
-fn show_headers(ui: &mut egui::Ui, headers: &HeadersReport) {
+fn show_headers(ui: &mut egui::Ui, report: &StaticReport, ui_state: &mut UiState) {
+    let Some(headers) = &report.headers else {
+        return;
+    };
+    let tables = report.headers_tables;
+    let loading = report.headers_progress.is_some();
+
+    if let Some(error) = &report.headers_error {
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            format!("No se pudieron cargar las cabeceras solicitadas: {error}"),
+        );
+        ui.add_space(6.0);
+    }
+
     for warning in &headers.warnings {
         ui.colored_label(
             ui.visuals().warn_fg_color,
@@ -60,6 +91,13 @@ fn show_headers(ui: &mut egui::Ui, headers: &HeadersReport) {
         );
     }
     if !headers.warnings.is_empty() {
+        ui.add_space(6.0);
+    }
+    if headers.truncated {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Resultado truncado por los topes configurados.",
+        );
         ui.add_space(6.0);
     }
 
@@ -148,172 +186,349 @@ fn show_headers(ui: &mut egui::Ui, headers: &HeadersReport) {
 
     ui.add_space(SECTION_GAP);
 
-    egui::CollapsingHeader::new(format!("Secciones ({})", headers.sections.len())).show(ui, |ui| {
+    egui::CollapsingHeader::new(table_title(
+        "Secciones",
+        tables.sections,
+        headers.sections.len(),
+        Some(headers.total_sections),
+    ))
+    .show(ui, |ui| {
+        table_controls(
+            ui,
+            tables.sections,
+            HeadersTable::Sections,
+            "secciones",
+            !loading,
+            ui_state,
+        );
+
         if headers.sections.is_empty() {
-            ui.weak("El binario no expone una tabla de secciones.");
+            ui.weak(if headers.total_sections == 0 {
+                "El binario no expone una tabla de secciones."
+            } else {
+                "No se conservaron secciones por el tope configurado."
+            });
             return;
         }
 
-        let widths = column_widths(ui.available_width(), 12.0, &[0.34, 0.26, 0.24, 0.16]);
-
-        egui::Grid::new("headers_sections_grid")
-            .num_columns(4)
-            .striped(true)
-            .spacing([12.0, ROW_SPACING])
-            .show(ui, |ui| {
-                cell(ui, widths[0], egui::RichText::new("Nombre").strong());
-                cell(ui, widths[1], egui::RichText::new("Dirección").strong());
-                cell(ui, widths[2], egui::RichText::new("Tamaño").strong());
-                cell(ui, widths[3], egui::RichText::new("Perm").strong());
-                ui.end_row();
-
-                for section in &headers.sections {
-                    let offset = match section.file_offset {
-                        Some(offset) => format!("0x{offset:x}"),
-                        None => String::from("—"),
-                    };
-                    let detail = format!(
-                        "Tipo: {}\nOffset: {}\nAlineación: 0x{:x}",
-                        section.kind, offset, section.align
-                    );
-
-                    cell(
-                        ui,
-                        widths[0],
-                        egui::RichText::new(section.name.as_str()).monospace(),
-                    )
-                    .on_hover_text(detail);
-
-                    let address = format!("0x{:x}", section.address);
-                    cell(
-                        ui,
-                        widths[1],
-                        egui::RichText::new(address.as_str()).monospace(),
-                    )
-                    .on_hover_text(&address);
-
-                    cell(
-                        ui,
-                        widths[2],
-                        egui::RichText::new(format!("{} bytes", section.size)).monospace(),
-                    );
-
-                    let (permissions, wx) = permissions_text(section.permissions);
-                    let text = egui::RichText::new(permissions).monospace();
-                    let text = if wx {
-                        text.color(ui.visuals().warn_fg_color).strong()
-                    } else {
-                        text
-                    };
-                    cell(ui, widths[3], text)
-                        .on_hover_text(permissions_tooltip(section.permissions));
-                    ui.end_row();
-                }
-            });
+        virtual_sections_table(ui, headers);
     });
 
     ui.add_space(SECTION_GAP);
 
-    egui::CollapsingHeader::new(format!("Imports ({})", headers.imports.len())).show(ui, |ui| {
+    egui::CollapsingHeader::new(table_title(
+        "Imports",
+        tables.imports,
+        headers.imports.len(),
+        headers.total_imports,
+    ))
+    .show(ui, |ui| {
         show_required_libraries(ui, headers);
+        table_controls(
+            ui,
+            tables.imports,
+            HeadersTable::Imports,
+            "imports",
+            !loading,
+            ui_state,
+        );
 
+        if tables.imports == HeadersTableState::NotRequested {
+            ui.weak("Tabla no solicitada.");
+            return;
+        }
         if headers.imports.is_empty() {
             ui.weak("Sin imports detectados.");
             return;
         }
 
-        let widths = column_widths(ui.available_width(), 18.0, &[0.36, 0.64]);
-
-        egui::Grid::new("headers_imports_grid")
-            .num_columns(2)
-            .striped(true)
-            .spacing([18.0, ROW_SPACING])
-            .show(ui, |ui| {
-                cell(ui, widths[0], egui::RichText::new("Origen").strong());
-                cell(ui, widths[1], egui::RichText::new("Símbolo").strong());
-                ui.end_row();
-
-                for import in &headers.imports {
-                    let origin = if !import.library.is_empty() {
-                        import.library.as_str()
-                    } else if let Some(version) = &import.version {
-                        version.as_str()
-                    } else {
-                        "—"
-                    };
-                    let origin_detail = match (import.library.is_empty(), &import.version) {
-                        (false, Some(version)) => {
-                            format!("Biblioteca: {}\nVersión: {version}", import.library)
-                        }
-                        (false, None) => format!("Biblioteca: {}", import.library),
-                        (true, Some(version)) => format!("Versión: {version}"),
-                        (true, None) => String::from("Origen no especificado"),
-                    };
-                    cell(ui, widths[0], egui::RichText::new(origin)).on_hover_text(origin_detail);
-
-                    let symbol = if import.weak {
-                        format!("{} (weak)", import.name)
-                    } else {
-                        import.name.clone()
-                    };
-                    let symbol_detail = if import.weak {
-                        format!("{}\nReferencia débil", import.name)
-                    } else {
-                        import.name.clone()
-                    };
-                    cell(ui, widths[1], egui::RichText::new(symbol).monospace())
-                        .on_hover_text(symbol_detail);
-                    ui.end_row();
-                }
-            });
+        virtual_imports_table(ui, headers);
     });
 
     ui.add_space(SECTION_GAP);
 
-    egui::CollapsingHeader::new(format!("Exports ({})", headers.exports.len())).show(ui, |ui| {
+    egui::CollapsingHeader::new(table_title(
+        "Exports",
+        tables.exports,
+        headers.exports.len(),
+        headers.total_exports,
+    ))
+    .show(ui, |ui| {
+        table_controls(
+            ui,
+            tables.exports,
+            HeadersTable::Exports,
+            "exports",
+            !loading,
+            ui_state,
+        );
+
+        if tables.exports == HeadersTableState::NotRequested {
+            ui.weak("Tabla no solicitada.");
+            return;
+        }
         if headers.exports.is_empty() {
             ui.weak("Sin exports detectados.");
             return;
         }
 
-        let widths = column_widths(ui.available_width(), 18.0, &[0.58, 0.42]);
-
-        egui::Grid::new("headers_exports_grid")
-            .num_columns(2)
-            .striped(true)
-            .spacing([18.0, ROW_SPACING])
-            .show(ui, |ui| {
-                cell(ui, widths[0], egui::RichText::new("Nombre").strong());
-                cell(ui, widths[1], egui::RichText::new("Destino").strong());
-                ui.end_row();
-
-                for export in &headers.exports {
-                    let name = if export.weak {
-                        format!("{} (weak)", export.name)
-                    } else {
-                        export.name.clone()
-                    };
-                    let name_detail = if export.weak {
-                        format!("{}\nSímbolo débil", export.name)
-                    } else {
-                        export.name.clone()
-                    };
-                    cell(ui, widths[0], egui::RichText::new(name).monospace())
-                        .on_hover_text(name_detail);
-
-                    cell(
-                        ui,
-                        widths[1],
-                        egui::RichText::new(export_target_text(&export.target)).monospace(),
-                    )
-                    .on_hover_text(export_target_tooltip(&export.target));
-                    ui.end_row();
-                }
-            });
+        virtual_exports_table(ui, headers);
     });
 
     ui.add_space(SECTION_GAP);
     show_protections(ui, &headers.protections);
+}
+
+fn table_title(
+    name: &str,
+    state: HeadersTableState,
+    loaded: usize,
+    total: Option<usize>,
+) -> String {
+    match state {
+        HeadersTableState::NotRequested => format!("{name} (no solicitada)"),
+        _ => match total {
+            Some(total) => format!("{name} ({loaded} de {total})"),
+            None => format!("{name} ({loaded})"),
+        },
+    }
+}
+
+fn table_state_label(state: HeadersTableState) -> &'static str {
+    match state {
+        HeadersTableState::NotRequested => "No solicitada",
+        HeadersTableState::Partial => "Parcial",
+        HeadersTableState::Complete => "Completa",
+    }
+}
+
+fn table_controls(
+    ui: &mut egui::Ui,
+    state: HeadersTableState,
+    table: HeadersTable,
+    noun: &str,
+    enabled: bool,
+    ui_state: &mut UiState,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(table_state_label(state));
+
+        if state != HeadersTableState::Complete {
+            let label = match state {
+                HeadersTableState::NotRequested => format!("Cargar {noun}"),
+                _ => String::from("Ampliar límite"),
+            };
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                ui_state.headers_request = Some(table);
+            }
+        }
+    });
+    ui.add_space(4.0);
+}
+
+fn virtual_row_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body) + CELL_PADDING + ROW_SPACING
+}
+
+fn virtual_sections_table(ui: &mut egui::Ui, headers: &HeadersReport) {
+    let widths = column_widths(ui.available_width(), 12.0, &[0.34, 0.26, 0.24, 0.16]);
+
+    egui::Grid::new("headers_sections_header")
+        .num_columns(4)
+        .spacing([12.0, ROW_SPACING])
+        .show(ui, |ui| {
+            cell(ui, widths[0], egui::RichText::new("Nombre").strong());
+            cell(ui, widths[1], egui::RichText::new("Dirección").strong());
+            cell(ui, widths[2], egui::RichText::new("Tamaño").strong());
+            cell(ui, widths[3], egui::RichText::new("Perm").strong());
+            ui.end_row();
+        });
+
+    egui::ScrollArea::vertical()
+        .id_salt("headers_sections_scroll")
+        .max_height(TABLE_MAX_HEIGHT)
+        .auto_shrink([false, true])
+        .show_rows(
+            ui,
+            virtual_row_height(ui),
+            headers.sections.len(),
+            |ui, range| {
+                let Some(rows) = headers.sections.get(range.clone()) else {
+                    return;
+                };
+                egui::Grid::new("headers_sections_rows")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([12.0, ROW_SPACING])
+                    .show(ui, |ui| {
+                        for section in rows {
+                            let offset = match section.file_offset {
+                                Some(offset) => format!("0x{offset:x}"),
+                                None => String::from("—"),
+                            };
+                            let detail = format!(
+                                "Tipo: {}\nOffset: {}\nAlineación: 0x{:x}",
+                                section.kind, offset, section.align
+                            );
+
+                            cell(
+                                ui,
+                                widths[0],
+                                egui::RichText::new(section.name.as_str()).monospace(),
+                            )
+                            .on_hover_text(detail);
+
+                            let address = format!("0x{:x}", section.address);
+                            cell(
+                                ui,
+                                widths[1],
+                                egui::RichText::new(address.as_str()).monospace(),
+                            )
+                            .on_hover_text(&address);
+
+                            cell(
+                                ui,
+                                widths[2],
+                                egui::RichText::new(format!("{} bytes", section.size)).monospace(),
+                            );
+
+                            let (permissions, wx) = permissions_text(section.permissions);
+                            let text = egui::RichText::new(permissions).monospace();
+                            let text = if wx {
+                                text.color(ui.visuals().warn_fg_color).strong()
+                            } else {
+                                text
+                            };
+                            cell(ui, widths[3], text)
+                                .on_hover_text(permissions_tooltip(section.permissions));
+                            ui.end_row();
+                        }
+                    });
+            },
+        );
+}
+
+fn virtual_imports_table(ui: &mut egui::Ui, headers: &HeadersReport) {
+    let widths = column_widths(ui.available_width(), 18.0, &[0.36, 0.64]);
+
+    egui::Grid::new("headers_imports_header")
+        .num_columns(2)
+        .spacing([18.0, ROW_SPACING])
+        .show(ui, |ui| {
+            cell(ui, widths[0], egui::RichText::new("Origen").strong());
+            cell(ui, widths[1], egui::RichText::new("Símbolo").strong());
+            ui.end_row();
+        });
+
+    egui::ScrollArea::vertical()
+        .id_salt("headers_imports_scroll")
+        .max_height(TABLE_MAX_HEIGHT)
+        .auto_shrink([false, true])
+        .show_rows(
+            ui,
+            virtual_row_height(ui),
+            headers.imports.len(),
+            |ui, range| {
+                let Some(rows) = headers.imports.get(range.clone()) else {
+                    return;
+                };
+                egui::Grid::new("headers_imports_rows")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([18.0, ROW_SPACING])
+                    .show(ui, |ui| {
+                        for import in rows {
+                            let origin = if !import.library.is_empty() {
+                                import.library.as_str()
+                            } else if let Some(version) = &import.version {
+                                version.as_str()
+                            } else {
+                                "—"
+                            };
+                            let origin_detail = match (import.library.is_empty(), &import.version) {
+                                (false, Some(version)) => {
+                                    format!("Biblioteca: {}\nVersión: {version}", import.library)
+                                }
+                                (false, None) => format!("Biblioteca: {}", import.library),
+                                (true, Some(version)) => format!("Versión: {version}"),
+                                (true, None) => String::from("Origen no especificado"),
+                            };
+                            cell(ui, widths[0], egui::RichText::new(origin))
+                                .on_hover_text(origin_detail);
+
+                            let symbol = if import.weak {
+                                format!("{} (weak)", import.name)
+                            } else {
+                                import.name.clone()
+                            };
+                            let symbol_detail = if import.weak {
+                                format!("{}\nReferencia débil", import.name)
+                            } else {
+                                import.name.clone()
+                            };
+                            cell(ui, widths[1], egui::RichText::new(symbol).monospace())
+                                .on_hover_text(symbol_detail);
+                            ui.end_row();
+                        }
+                    });
+            },
+        );
+}
+
+fn virtual_exports_table(ui: &mut egui::Ui, headers: &HeadersReport) {
+    let widths = column_widths(ui.available_width(), 18.0, &[0.58, 0.42]);
+
+    egui::Grid::new("headers_exports_header")
+        .num_columns(2)
+        .spacing([18.0, ROW_SPACING])
+        .show(ui, |ui| {
+            cell(ui, widths[0], egui::RichText::new("Nombre").strong());
+            cell(ui, widths[1], egui::RichText::new("Destino").strong());
+            ui.end_row();
+        });
+
+    egui::ScrollArea::vertical()
+        .id_salt("headers_exports_scroll")
+        .max_height(TABLE_MAX_HEIGHT)
+        .auto_shrink([false, true])
+        .show_rows(
+            ui,
+            virtual_row_height(ui),
+            headers.exports.len(),
+            |ui, range| {
+                let Some(rows) = headers.exports.get(range.clone()) else {
+                    return;
+                };
+                egui::Grid::new("headers_exports_rows")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([18.0, ROW_SPACING])
+                    .show(ui, |ui| {
+                        for export in rows {
+                            let name = if export.weak {
+                                format!("{} (weak)", export.name)
+                            } else {
+                                export.name.clone()
+                            };
+                            let name_detail = if export.weak {
+                                format!("{}\nSímbolo débil", export.name)
+                            } else {
+                                export.name.clone()
+                            };
+                            cell(ui, widths[0], egui::RichText::new(name).monospace())
+                                .on_hover_text(name_detail);
+
+                            cell(
+                                ui,
+                                widths[1],
+                                egui::RichText::new(export_target_text(&export.target)).monospace(),
+                            )
+                            .on_hover_text(export_target_tooltip(&export.target));
+                            ui.end_row();
+                        }
+                    });
+            },
+        );
 }
 
 fn show_protections(ui: &mut egui::Ui, protections: &Protections) {
@@ -569,6 +784,16 @@ fn show_required_libraries(ui: &mut egui::Ui, headers: &HeadersReport) {
         }
     });
     ui.add_space(4.0);
+}
+
+fn headers_stage_label(stage: HeadersStage) -> &'static str {
+    match stage {
+        HeadersStage::Opened => "cabeceras leídas",
+        HeadersStage::Sections => "secciones",
+        HeadersStage::Imports => "imports",
+        HeadersStage::Exports => "exports",
+        HeadersStage::Metadata => "metadatos",
+    }
 }
 
 fn permissions_text(permissions: Option<SectionPermissions>) -> (String, bool) {
