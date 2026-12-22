@@ -6,6 +6,9 @@ use crate::static_analysis::{
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Eventos máximos que se drenan por job en cada frame para no monopolizar la UI.
+const MAX_EVENTS_PER_JOB_FRAME: usize = 64;
+
 /// Estado del ciclo de análisis en la aplicación.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AnalysisState {
@@ -30,6 +33,7 @@ pub struct WatchbinApp {
     entropy_job: Option<EntropyJob>,
     headers_config: HeadersConfig,
     generation: u64,
+    drain_exhausted: bool,
 }
 
 impl WatchbinApp {
@@ -46,6 +50,12 @@ impl WatchbinApp {
             || self.headers_job.is_some()
             || self.strings_job.is_some()
             || self.entropy_job.is_some()
+    }
+
+    /// El último `poll` cortó un backlog por el tope del frame; la UI debería
+    /// repintar de inmediato en vez de esperar el próximo intervalo.
+    pub fn needs_immediate_repaint(&self) -> bool {
+        self.drain_exhausted
     }
 
     pub fn path_text(&self) -> &str {
@@ -102,6 +112,7 @@ impl WatchbinApp {
 
     /// Avanza el trabajo en curso sin bloquear. Devuelve `true` mientras siga pendiente.
     pub fn poll(&mut self) -> bool {
+        self.drain_exhausted = false;
         let hash_pending = self.poll_hash_job();
         let headers_pending = self.poll_headers_job();
         let strings_pending = self.poll_strings_job();
@@ -150,45 +161,53 @@ impl WatchbinApp {
     }
 
     fn poll_headers_job(&mut self) -> bool {
-        let Some(job) = self.headers_job.as_mut() else {
+        let Some(mut job) = self.headers_job.take() else {
             return false;
         };
-
-        let event = job.poll();
         let generation = job.generation();
 
-        match event {
-            None => true,
-            Some(HeadersEvent::Progress(progress)) => {
-                self.report.headers_progress = Some(progress);
-                true
-            }
-            Some(HeadersEvent::Finished(result)) => {
-                self.headers_job = None;
-                self.report.headers_progress = None;
-                // Un resultado de una generación vieja ya no representa la ruta actual.
-                if generation == self.generation {
-                    match result {
-                        Ok(headers) => {
-                            self.report.headers_tables = HeadersTables {
-                                sections: table_state(true, headers.sections_truncated),
-                                imports: table_state(
-                                    self.headers_config.include_imports,
-                                    headers.imports_truncated,
-                                ),
-                                exports: table_state(
-                                    self.headers_config.include_exports,
-                                    headers.exports_truncated,
-                                ),
-                            };
-                            self.report.headers = Some(headers);
-                        }
-                        Err(error) => self.report.headers_error = Some(error),
-                    }
+        let outcome = drain_bounded_events(
+            || job.poll(),
+            |event| match event {
+                HeadersEvent::Progress(progress) => {
+                    self.report.headers_progress = Some(progress);
+                    false
                 }
-                false
-            }
+                HeadersEvent::Finished(result) => {
+                    self.report.headers_progress = None;
+                    // Un resultado de una generación vieja ya no representa la ruta actual.
+                    if generation == self.generation {
+                        match result {
+                            Ok(headers) => {
+                                self.report.headers_tables = HeadersTables {
+                                    sections: table_state(true, headers.sections_truncated),
+                                    imports: table_state(
+                                        self.headers_config.include_imports,
+                                        headers.imports_truncated,
+                                    ),
+                                    exports: table_state(
+                                        self.headers_config.include_exports,
+                                        headers.exports_truncated,
+                                    ),
+                                };
+                                self.report.headers = Some(headers);
+                            }
+                            Err(error) => self.report.headers_error = Some(error),
+                        }
+                    }
+                    true
+                }
+            },
+        );
+
+        if outcome == DrainOutcome::Finished {
+            return false;
         }
+        if outcome == DrainOutcome::BudgetExhausted {
+            self.drain_exhausted = true;
+        }
+        self.headers_job = Some(job);
+        true
     }
 
     /// Carga o amplía una tabla de cabeceras del archivo actual, en segundo plano.
@@ -238,61 +257,77 @@ impl WatchbinApp {
     }
 
     fn poll_entropy_job(&mut self) -> bool {
-        let Some(job) = self.entropy_job.as_mut() else {
+        let Some(mut job) = self.entropy_job.take() else {
             return false;
         };
-
-        let event = job.poll();
         let generation = job.generation();
 
-        match event {
-            None => true,
-            Some(EntropyEvent::Progress(progress)) => {
-                self.report.entropy_progress = Some(progress);
-                true
-            }
-            Some(EntropyEvent::Finished(result)) => {
-                self.entropy_job = None;
-                self.report.entropy_progress = None;
-                // Un resultado de una generación vieja ya no representa la ruta actual.
-                if generation == self.generation {
-                    match result {
-                        Ok(entropy) => self.report.entropy = Some(entropy),
-                        Err(error) => self.report.entropy_error = Some(error),
-                    }
+        let outcome = drain_bounded_events(
+            || job.poll(),
+            |event| match event {
+                EntropyEvent::Progress(progress) => {
+                    self.report.entropy_progress = Some(progress);
+                    false
                 }
-                false
-            }
+                EntropyEvent::Finished(result) => {
+                    self.report.entropy_progress = None;
+                    // Un resultado de una generación vieja ya no representa la ruta actual.
+                    if generation == self.generation {
+                        match result {
+                            Ok(entropy) => self.report.entropy = Some(entropy),
+                            Err(error) => self.report.entropy_error = Some(error),
+                        }
+                    }
+                    true
+                }
+            },
+        );
+
+        if outcome == DrainOutcome::Finished {
+            return false;
         }
+        if outcome == DrainOutcome::BudgetExhausted {
+            self.drain_exhausted = true;
+        }
+        self.entropy_job = Some(job);
+        true
     }
 
     fn poll_strings_job(&mut self) -> bool {
-        let Some(job) = self.strings_job.as_mut() else {
+        let Some(mut job) = self.strings_job.take() else {
             return false;
         };
-
-        let event = job.poll();
         let generation = job.generation();
 
-        match event {
-            None => true,
-            Some(StringsEvent::Progress(progress)) => {
-                self.report.strings_progress = Some(progress);
-                true
-            }
-            Some(StringsEvent::Finished(result)) => {
-                self.strings_job = None;
-                self.report.strings_progress = None;
-                // Un resultado de una generación vieja ya no representa la ruta actual.
-                if generation == self.generation {
-                    match result {
-                        Ok(strings) => self.report.strings = Some(strings),
-                        Err(error) => self.report.strings_error = Some(error),
-                    }
+        let outcome = drain_bounded_events(
+            || job.poll(),
+            |event| match event {
+                StringsEvent::Progress(progress) => {
+                    self.report.strings_progress = Some(progress);
+                    false
                 }
-                false
-            }
+                StringsEvent::Finished(result) => {
+                    self.report.strings_progress = None;
+                    // Un resultado de una generación vieja ya no representa la ruta actual.
+                    if generation == self.generation {
+                        match result {
+                            Ok(strings) => self.report.strings = Some(strings),
+                            Err(error) => self.report.strings_error = Some(error),
+                        }
+                    }
+                    true
+                }
+            },
+        );
+
+        if outcome == DrainOutcome::Finished {
+            return false;
         }
+        if outcome == DrainOutcome::BudgetExhausted {
+            self.drain_exhausted = true;
+        }
+        self.strings_job = Some(job);
+        true
     }
 
     fn resolve_path(&self) -> Option<PathBuf> {
@@ -317,6 +352,35 @@ impl WatchbinApp {
         // Invalida cualquier resultado que todavía esté en vuelo.
         self.generation = self.generation.wrapping_add(1);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOutcome {
+    /// No quedan eventos por ahora; el job sigue pendiente.
+    Pending,
+    /// Se procesó el evento terminal.
+    Finished,
+    /// Se alcanzó el tope del frame y puede quedar backlog.
+    BudgetExhausted,
+}
+
+/// Drena como máximo [`MAX_EVENTS_PER_JOB_FRAME`] eventos.
+/// `handle` devuelve `true` cuando el evento es terminal.
+fn drain_bounded_events<T>(
+    mut next: impl FnMut() -> Option<T>,
+    mut handle: impl FnMut(T) -> bool,
+) -> DrainOutcome {
+    for _ in 0..MAX_EVENTS_PER_JOB_FRAME {
+        match next() {
+            None => return DrainOutcome::Pending,
+            Some(event) => {
+                if handle(event) {
+                    return DrainOutcome::Finished;
+                }
+            }
+        }
+    }
+    DrainOutcome::BudgetExhausted
 }
 
 fn table_state(requested: bool, truncated: bool) -> HeadersTableState {
@@ -490,6 +554,48 @@ mod tests {
         );
         assert!(!app.is_busy());
         assert!(!app.poll());
+    }
+
+    #[test]
+    fn drains_backlog_and_applies_finished_in_few_polls() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Progress(usize),
+            Finished(u64),
+        }
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for index in 0..250 {
+            sender.send(Event::Progress(index)).unwrap();
+        }
+        sender.send(Event::Finished(42)).unwrap();
+
+        let mut drain_calls = 0usize;
+        let mut progress_seen = 0usize;
+        let mut finished = None;
+        let mut outcome = DrainOutcome::BudgetExhausted;
+
+        while outcome != DrainOutcome::Finished && drain_calls < 10 {
+            drain_calls += 1;
+            outcome = drain_bounded_events(
+                || receiver.try_recv().ok(),
+                |event| match event {
+                    Event::Progress(_) => {
+                        progress_seen += 1;
+                        false
+                    }
+                    Event::Finished(value) => {
+                        finished = Some(value);
+                        true
+                    }
+                },
+            );
+        }
+
+        assert_eq!(outcome, DrainOutcome::Finished);
+        assert_eq!(finished, Some(42));
+        assert_eq!(progress_seen, 250);
+        assert!(drain_calls <= 5, "tardó {drain_calls} drenajes");
     }
 
     #[test]

@@ -60,6 +60,12 @@ pub struct HeadersConfig {
     pub max_sections: usize,
     pub max_imports: usize,
     pub max_exports: usize,
+    /// Máximo de segmentos ejecutables o WX conservados por vector.
+    pub max_segments: usize,
+    /// Máximo de bibliotecas `DT_NEEDED` conservadas.
+    pub max_needed_libraries: usize,
+    /// Máximo de advertencias conservadas.
+    pub max_warnings: usize,
     /// El pase base automático los deja apagados para no parsear tablas pesadas.
     pub include_imports: bool,
     pub include_exports: bool,
@@ -71,6 +77,9 @@ impl Default for HeadersConfig {
             max_sections: 1024,
             max_imports: 1024,
             max_exports: 1024,
+            max_segments: 1024,
+            max_needed_libraries: 1024,
+            max_warnings: 64,
             include_imports: false,
             include_exports: false,
         }
@@ -148,6 +157,9 @@ pub enum ExportTargetInfo {
 pub struct ElfMetadata {
     pub interpreter: Option<String>,
     pub needed_libraries: Vec<String>,
+    /// Total de entradas `DT_NEEDED`, aunque el vector esté acotado.
+    pub total_needed_libraries: usize,
+    pub needed_libraries_truncated: bool,
     pub soname: Option<String>,
 }
 
@@ -163,10 +175,15 @@ pub struct Protections {
     pub executable_sections: Vec<String>,
     /// Segmentos con permiso de ejecución.
     pub executable_segments: Vec<String>,
+    /// Total de segmentos ejecutables, aunque el vector esté acotado.
+    pub total_executable_segments: usize,
+    pub executable_segments_truncated: bool,
     /// Secciones con escritura y ejecución simultáneas.
     pub wx_sections: Vec<String>,
     /// Segmentos con escritura y ejecución simultáneas.
     pub wx_segments: Vec<String>,
+    pub total_wx_segments: usize,
+    pub wx_segments_truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -651,16 +668,38 @@ fn analyze_opened(
         )?;
     }
 
-    let protections =
-        detect_protections(&object, &report.sections, &report.imports, &report.exports);
+    let protections = detect_protections(
+        &object,
+        config,
+        &report.sections,
+        &report.imports,
+        &report.exports,
+    );
     report.protections = protections;
 
-    if let Some(metadata) = elf_metadata(&object, &mut report.warnings) {
+    if let Some(metadata) = elf_metadata(&object, config, &mut report.warnings) {
         report.elf = Some(metadata);
     }
 
-    report.truncated =
-        report.sections_truncated || report.imports_truncated || report.exports_truncated;
+    if report.protections.executable_segments_truncated || report.protections.wx_segments_truncated
+    {
+        report.warnings.push(format!(
+            "Segmentos truncados: {} ejecutables y {} WX conservados (max_segments = {}).",
+            report.protections.executable_segments.len(),
+            report.protections.wx_segments.len(),
+            config.max_segments
+        ));
+    }
+
+    report.truncated = report.sections_truncated
+        || report.imports_truncated
+        || report.exports_truncated
+        || report.protections.executable_segments_truncated
+        || report.protections.wx_segments_truncated
+        || report
+            .elf
+            .as_ref()
+            .is_some_and(|elf| elf.needed_libraries_truncated);
 
     emit_progress(
         on_progress,
@@ -691,6 +730,17 @@ fn emit_progress(
         Ok(())
     } else {
         Err(HeadersError::cancelled())
+    }
+}
+
+fn push_warning(warnings: &mut Vec<String>, config: &HeadersConfig, message: impl Into<String>) {
+    if warnings.len() < config.max_warnings {
+        warnings.push(message.into());
+    } else if warnings.len() == config.max_warnings {
+        warnings.push(format!(
+            "Se omitieron advertencias adicionales (max_warnings = {}).",
+            config.max_warnings
+        ));
     }
 }
 
@@ -751,6 +801,7 @@ fn export_target(target: ExportTarget<'_>) -> ExportTargetInfo {
 
 fn detect_protections<'data, R: ReadRef<'data>>(
     object: &object::File<'data, R>,
+    config: &HeadersConfig,
     sections: &[SectionInfo],
     imports: &[ImportInfo],
     exports: &[ExportInfo],
@@ -764,7 +815,13 @@ fn detect_protections<'data, R: ReadRef<'data>>(
     let mut protections = Protections {
         pie,
         nx,
-        stack_canary: canary_status(object, imports, exports),
+        stack_canary: canary_status(
+            object,
+            imports,
+            exports,
+            config.include_imports,
+            config.include_exports,
+        ),
         relro: RelroStatus::NotApplicable,
         symbols: symbols_status(object, sections),
         ..Protections::default()
@@ -781,21 +838,52 @@ fn detect_protections<'data, R: ReadRef<'data>>(
         }
     }
 
+    let mut total_executable_segments = 0usize;
+    let mut total_wx_segments = 0usize;
+    let mut executable_capped = false;
+    let mut wx_capped = false;
     for segment in object.segments() {
         let permissions = segment.permissions();
+
+        if permissions.executable() {
+            total_executable_segments = total_executable_segments.saturating_add(1);
+            if protections.executable_segments.len() >= config.max_segments {
+                executable_capped = true;
+            }
+        }
+        if permissions.writable() && permissions.executable() {
+            total_wx_segments = total_wx_segments.saturating_add(1);
+            if protections.wx_segments.len() >= config.max_segments {
+                wx_capped = true;
+            }
+        }
+
+        let store_executable =
+            permissions.executable() && protections.executable_segments.len() < config.max_segments;
+        let store_wx = permissions.writable()
+            && permissions.executable()
+            && protections.wx_segments.len() < config.max_segments;
+        if !store_executable && !store_wx {
+            continue;
+        }
+
         let name = segment.name().ok().flatten().unwrap_or("segmento");
         let label = format!(
             "{name} 0x{:x}-0x{:x}",
             segment.address(),
             segment.address().saturating_add(segment.size())
         );
-        if permissions.executable() {
+        if store_executable {
             protections.executable_segments.push(label.clone());
         }
-        if permissions.writable() && permissions.executable() {
+        if store_wx {
             protections.wx_segments.push(label);
         }
     }
+    protections.total_executable_segments = total_executable_segments;
+    protections.total_wx_segments = total_wx_segments;
+    protections.executable_segments_truncated = executable_capped;
+    protections.wx_segments_truncated = wx_capped;
 
     match object {
         object::File::Elf32(file) => apply_elf_protections(file, &mut protections),
@@ -996,6 +1084,8 @@ fn canary_status<'data, R: ReadRef<'data>>(
     object: &object::File<'data, R>,
     imports: &[ImportInfo],
     exports: &[ExportInfo],
+    imports_requested: bool,
+    exports_requested: bool,
 ) -> CanaryStatus {
     let mut found = imports
         .iter()
@@ -1005,14 +1095,22 @@ fn canary_status<'data, R: ReadRef<'data>>(
             .any(|export| is_canary_name(export.name.as_bytes()));
     let mut observable = !imports.is_empty() || !exports.is_empty();
 
-    for symbol in object.symbols() {
+    // dynsym además de symtab: en binarios stripped suele ser la única tabla.
+    for symbol in object.dynamic_symbols().chain(object.symbols()) {
         observable = true;
         if let Ok(name) = symbol.name_bytes() {
             found |= is_canary_name(name);
         }
     }
 
-    canary_status_from(found, observable)
+    if found {
+        CanaryStatus::Present
+    } else if !imports_requested || !exports_requested {
+        // Alcance parcial: la canary puede estar en una tabla que no se cargó.
+        CanaryStatus::Unknown
+    } else {
+        canary_status_from(found, observable)
+    }
 }
 
 fn canary_status_from(found: bool, observable: bool) -> CanaryStatus {
@@ -1068,17 +1166,19 @@ fn symbols_status_from(has_symtab: bool, has_symbols: bool, format: BinaryFormat
 
 fn elf_metadata<'data, R: ReadRef<'data>>(
     object: &object::File<'data, R>,
+    config: &HeadersConfig,
     warnings: &mut Vec<String>,
 ) -> Option<ElfMetadata> {
     match object {
-        object::File::Elf32(file) => Some(extract_elf_metadata(file, warnings)),
-        object::File::Elf64(file) => Some(extract_elf_metadata(file, warnings)),
+        object::File::Elf32(file) => Some(extract_elf_metadata(file, config, warnings)),
+        object::File::Elf64(file) => Some(extract_elf_metadata(file, config, warnings)),
         _ => None,
     }
 }
 
 fn extract_elf_metadata<'data, Elf, R>(
     file: &ElfFile<'data, Elf, R>,
+    config: &HeadersConfig,
     warnings: &mut Vec<String>,
 ) -> ElfMetadata
 where
@@ -1096,7 +1196,11 @@ where
                 }
             }
             Ok(None) => {}
-            Err(error) => warnings.push(format!("No se pudo leer PT_INTERP: {error}")),
+            Err(error) => push_warning(
+                warnings,
+                config,
+                format!("No se pudo leer PT_INTERP: {error}"),
+            ),
         }
     }
 
@@ -1104,30 +1208,61 @@ where
         Ok(table) => {
             for entry in table.iter() {
                 match entry.tag {
-                    object::elf::DT_NEEDED => match table.string(entry) {
-                        Ok(library) => metadata
-                            .needed_libraries
-                            .push(String::from_utf8_lossy(library).into_owned()),
-                        Err(error) => warnings
-                            .push(format!("No se pudo leer una biblioteca requerida: {error}")),
-                    },
+                    object::elf::DT_NEEDED => {
+                        metadata.total_needed_libraries =
+                            metadata.total_needed_libraries.saturating_add(1);
+                        if metadata.needed_libraries.len() >= config.max_needed_libraries {
+                            metadata.needed_libraries_truncated = true;
+                            continue;
+                        }
+                        match table.string(entry) {
+                            Ok(library) => metadata
+                                .needed_libraries
+                                .push(String::from_utf8_lossy(library).into_owned()),
+                            Err(error) => push_warning(
+                                warnings,
+                                config,
+                                format!("No se pudo leer una biblioteca requerida: {error}"),
+                            ),
+                        }
+                    }
                     object::elf::DT_SONAME => match table.string(entry) {
                         Ok(soname) => {
                             metadata.soname = Some(String::from_utf8_lossy(soname).into_owned());
                         }
-                        Err(error) => {
-                            warnings.push(format!("No se pudo leer DT_SONAME: {error}"));
-                        }
+                        Err(error) => push_warning(
+                            warnings,
+                            config,
+                            format!("No se pudo leer DT_SONAME: {error}"),
+                        ),
                     },
                     _ => {}
                 }
             }
         }
-        Err(error) => warnings.push(format!("No se pudo leer la tabla dinámica ELF: {error}")),
+        Err(error) => push_warning(
+            warnings,
+            config,
+            format!("No se pudo leer la tabla dinámica ELF: {error}"),
+        ),
     }
 
     metadata.needed_libraries.sort_unstable();
     metadata.needed_libraries.dedup();
+
+    if metadata.needed_libraries_truncated {
+        push_warning(
+            warnings,
+            config,
+            format!(
+                "Bibliotecas requeridas truncadas: {} de {} (max_needed_libraries = {}).",
+                metadata.needed_libraries.len(),
+                metadata.total_needed_libraries,
+                config.max_needed_libraries
+            ),
+        );
+    }
+
     metadata
 }
 
@@ -1297,7 +1432,6 @@ mod tests {
             assert_ne!(report.protections.pie, PieStatus::Unknown);
             assert_ne!(report.protections.nx, NxStatus::Unknown);
             assert_ne!(report.protections.relro, RelroStatus::Unknown);
-            assert_ne!(report.protections.stack_canary, CanaryStatus::Unknown);
             assert_eq!(report.protections.symbols, SymbolStatus::NotStripped);
             assert!(
                 report
@@ -1308,6 +1442,218 @@ mod tests {
             );
             assert!(!report.protections.executable_segments.is_empty());
         }
+    }
+
+    /// ELF64 mínimo con `segment_count` PT_LOAD RWX y `needed_count` DT_NEEDED.
+    fn synthetic_elf_with_segments_and_needed(segment_count: u16, needed_count: usize) -> Vec<u8> {
+        fn put_u16(data: &mut Vec<u8>, value: u16) {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        fn put_u32(data: &mut Vec<u8>, value: u32) {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        fn put_u64(data: &mut Vec<u8>, value: u64) {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        fn align8(value: u64) -> u64 {
+            (value.saturating_add(7)) & !7
+        }
+
+        let mut strtab = Vec::new();
+        let mut dynamic = Vec::new();
+        for index in 0..needed_count {
+            let name = format!("lib{index}.so\0");
+            dynamic.extend_from_slice(&1i64.to_le_bytes()); // DT_NEEDED
+            dynamic.extend_from_slice(&(strtab.len() as u64).to_le_bytes());
+            strtab.extend_from_slice(name.as_bytes());
+        }
+        dynamic.extend_from_slice(&0i64.to_le_bytes()); // DT_NULL
+        dynamic.extend_from_slice(&0u64.to_le_bytes());
+
+        let mut shstrtab = vec![0u8];
+        let dynamic_name = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".dynamic\0");
+        let dynstr_name = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".dynstr\0");
+        let shstrtab_name = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let phoff = 64u64;
+        let strtab_off = phoff + u64::from(segment_count) * 56;
+        let dyn_off = align8(strtab_off + strtab.len() as u64);
+        let shstr_off = align8(dyn_off + dynamic.len() as u64);
+        let shoff = align8(shstr_off + shstrtab.len() as u64);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\x7fELF");
+        data.push(2); // 64 bits
+        data.push(1); // little-endian
+        data.push(1); // versión
+        data.extend_from_slice(&[0u8; 9]);
+        put_u16(&mut data, 3); // ET_DYN
+        put_u16(&mut data, 62); // EM_X86_64
+        put_u32(&mut data, 1); // versión
+        put_u64(&mut data, 0); // entry
+        put_u64(&mut data, phoff);
+        put_u64(&mut data, shoff);
+        put_u32(&mut data, 0); // flags
+        put_u16(&mut data, 64); // ehsize
+        put_u16(&mut data, 56); // phentsize
+        put_u16(&mut data, segment_count);
+        put_u16(&mut data, 64); // shentsize
+        put_u16(&mut data, 4); // shnum
+        put_u16(&mut data, 3); // shstrndx
+
+        for index in 0..segment_count {
+            put_u32(&mut data, 1); // PT_LOAD
+            put_u32(&mut data, 7); // R | W | X
+            put_u64(&mut data, 0); // offset
+            put_u64(&mut data, u64::from(index) * 0x1000);
+            put_u64(&mut data, u64::from(index) * 0x1000);
+            put_u64(&mut data, 0); // filesz
+            put_u64(&mut data, 0x1000);
+            put_u64(&mut data, 0x1000);
+        }
+
+        data.extend_from_slice(&strtab);
+        data.resize(dyn_off as usize, 0);
+        data.extend_from_slice(&dynamic);
+        data.resize(shstr_off as usize, 0);
+        data.extend_from_slice(&shstrtab);
+        data.resize(shoff as usize, 0);
+
+        // Sección 0: nula.
+        data.resize(data.len() + 64, 0);
+        // Sección 1: SHT_DYNAMIC enlazada a la sección 2.
+        put_u32(&mut data, dynamic_name);
+        put_u32(&mut data, 6);
+        put_u64(&mut data, 0);
+        put_u64(&mut data, 0);
+        put_u64(&mut data, dyn_off);
+        put_u64(&mut data, dynamic.len() as u64);
+        put_u32(&mut data, 2);
+        put_u32(&mut data, 0);
+        put_u64(&mut data, 8);
+        put_u64(&mut data, 16);
+        // Sección 2: SHT_STRTAB de la tabla dinámica.
+        put_u32(&mut data, dynstr_name);
+        put_u32(&mut data, 3);
+        put_u64(&mut data, 0);
+        put_u64(&mut data, 0);
+        put_u64(&mut data, strtab_off);
+        put_u64(&mut data, strtab.len() as u64);
+        put_u32(&mut data, 0);
+        put_u32(&mut data, 0);
+        put_u64(&mut data, 1);
+        put_u64(&mut data, 0);
+        // Sección 3: SHT_STRTAB con nombres de secciones.
+        put_u32(&mut data, shstrtab_name);
+        put_u32(&mut data, 3);
+        put_u64(&mut data, 0);
+        put_u64(&mut data, 0);
+        put_u64(&mut data, shstr_off);
+        put_u64(&mut data, shstrtab.len() as u64);
+        put_u32(&mut data, 0);
+        put_u32(&mut data, 0);
+        put_u64(&mut data, 1);
+        put_u64(&mut data, 0);
+
+        data
+    }
+
+    /// COFF mínimo con un único símbolo en la tabla de símbolos.
+    fn synthetic_coff_with_symbol(name: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&0x8664u16.to_le_bytes()); // machine
+        data.extend_from_slice(&0u16.to_le_bytes()); // sections
+        data.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+        data.extend_from_slice(&20u32.to_le_bytes()); // symbol table offset
+        data.extend_from_slice(&1u32.to_le_bytes()); // symbol count
+        data.extend_from_slice(&0u16.to_le_bytes()); // optional header size
+        data.extend_from_slice(&0u16.to_le_bytes()); // characteristics
+
+        let mut name_field = [0u8; 8];
+        let mut string_table = Vec::new();
+        if name.len() <= 8 {
+            name_field[..name.len()].copy_from_slice(name);
+        } else {
+            // Nombre largo: ceros + offset dentro de la string table.
+            name_field[4..].copy_from_slice(&4u32.to_le_bytes());
+            string_table.extend_from_slice(name);
+            string_table.push(0);
+        }
+
+        data.extend_from_slice(&name_field);
+        data.extend_from_slice(&0u32.to_le_bytes()); // value
+        data.extend_from_slice(&0i16.to_le_bytes()); // section number
+        data.extend_from_slice(&0u16.to_le_bytes()); // type
+        data.push(2); // storage class external
+        data.push(0); // auxiliary symbols
+        data.extend_from_slice(&((4 + string_table.len()) as u32).to_le_bytes());
+        data.extend_from_slice(&string_table);
+        data
+    }
+
+    #[test]
+    fn many_segments_and_needed_libraries_are_capped() {
+        let data = synthetic_elf_with_segments_and_needed(2000, 5000);
+        let path = temp_file("elf-capped", &data);
+        let config = HeadersConfig {
+            max_segments: 4,
+            max_needed_libraries: 3,
+            ..HeadersConfig::default()
+        };
+
+        let report =
+            analyze_path_with(&path, &config).expect("el ELF sintético debería analizarse");
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(report.protections.executable_segments.len(), 4);
+        assert_eq!(report.protections.total_executable_segments, 2000);
+        assert!(report.protections.executable_segments_truncated);
+        assert_eq!(report.protections.wx_segments.len(), 4);
+        assert_eq!(report.protections.total_wx_segments, 2000);
+        assert!(report.protections.wx_segments_truncated);
+
+        let elf = report.elf.expect("debería haber metadatos ELF");
+        assert_eq!(elf.needed_libraries.len(), 3);
+        assert_eq!(elf.total_needed_libraries, 5000);
+        assert!(elf.needed_libraries_truncated);
+        assert!(report.truncated);
+    }
+
+    #[test]
+    fn canary_scope_is_honest() {
+        let data = synthetic_coff_with_symbol(b"not_a_canary");
+        let path = temp_file("canary-scope", &data);
+
+        let partial =
+            analyze_path_with(&path, &HeadersConfig::default()).expect("COFF sintético válido");
+        assert_eq!(partial.protections.stack_canary, CanaryStatus::Unknown);
+
+        let complete = analyze_path_with(
+            &path,
+            &HeadersConfig {
+                include_imports: true,
+                include_exports: true,
+                ..HeadersConfig::default()
+            },
+        )
+        .expect("COFF sintético válido");
+        assert_eq!(complete.protections.stack_canary, CanaryStatus::Absent);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn canary_is_present_when_symbols_contain_stack_check() {
+        let data = synthetic_coff_with_symbol(b"__stack_chk_fail");
+        let path = temp_file("canary-present", &data);
+
+        let report =
+            analyze_path_with(&path, &HeadersConfig::default()).expect("COFF sintético válido");
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(report.protections.stack_canary, CanaryStatus::Present);
     }
 
     #[test]

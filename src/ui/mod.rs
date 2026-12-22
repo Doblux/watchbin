@@ -23,6 +23,20 @@ pub struct UiState {
     pub entropy_only_high: bool,
     /// Pedido de carga/ampliación de una tabla de cabeceras; lo aplica `app.rs`.
     pub headers_request: Option<HeadersTable>,
+    /// Índices filtrados de Strings; se recalculan solo si cambia la clave.
+    pub strings_filter_cache: StringsFilterCache,
+}
+
+/// Caché del filtro de la pestaña Strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StringsFilterCache {
+    valid: bool,
+    query: String,
+    min_len: usize,
+    findings_len: usize,
+    total_found: usize,
+    bytes_scanned: u64,
+    indices: Vec<usize>,
 }
 
 impl Default for UiState {
@@ -33,6 +47,7 @@ impl Default for UiState {
             strings_min_len: 4,
             entropy_only_high: false,
             headers_request: None,
+            strings_filter_cache: StringsFilterCache::default(),
         }
     }
 }
@@ -47,7 +62,12 @@ pub struct WatchbinGui {
 impl eframe::App for WatchbinGui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.app.poll() {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            if self.app.needs_immediate_repaint() {
+                // Quedó backlog por drenar: no esperar el intervalo de 100 ms.
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
         }
 
         egui::Panel::top("top_bar").show(ui, |ui| {
@@ -57,7 +77,7 @@ impl eframe::App for WatchbinGui {
         });
 
         egui::Panel::bottom("status_bar").show(ui, |ui| {
-            status_bar::show(ui, self.app.state(), self.app.report());
+            status_bar::show(ui, self.app.state(), self.app.report(), self.app.is_busy());
         });
 
         egui::CentralPanel::default_margins().show(ui, |ui| {

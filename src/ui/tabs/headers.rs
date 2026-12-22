@@ -581,6 +581,8 @@ fn show_protections(ui: &mut egui::Ui, protections: &Protections) {
                     let (executable_text, executable_tooltip) = region_summary(
                         &protections.executable_sections,
                         &protections.executable_segments,
+                        protections.total_executable_segments,
+                        protections.executable_segments_truncated,
                         "No se detectaron regiones ejecutables.",
                     );
                     protection_row(
@@ -594,10 +596,12 @@ fn show_protections(ui: &mut egui::Ui, protections: &Protections) {
                     let (wx_text, wx_tooltip) = region_summary(
                         &protections.wx_sections,
                         &protections.wx_segments,
+                        protections.total_wx_segments,
+                        protections.wx_segments_truncated,
                         "No se detectaron regiones con escritura y ejecución simultáneas.",
                     );
                     let has_wx =
-                        !protections.wx_sections.is_empty() || !protections.wx_segments.is_empty();
+                        !protections.wx_sections.is_empty() || protections.total_wx_segments > 0;
                     let wx_value = egui::RichText::new(wx_text);
                     let wx_value = if has_wx {
                         wx_value.color(ui.visuals().warn_fg_color).strong()
@@ -624,9 +628,11 @@ fn protection_row(ui: &mut egui::Ui, widths: &[f32], label: &str, value: &str, t
 fn region_summary(
     sections: &[String],
     segments: &[String],
+    total_segments: usize,
+    truncated: bool,
     empty_tooltip: &str,
 ) -> (String, String) {
-    if sections.is_empty() && segments.is_empty() {
+    if sections.is_empty() && segments.is_empty() && !truncated {
         return (String::from("Ninguna"), empty_tooltip.to_owned());
     }
 
@@ -637,17 +643,31 @@ fn region_summary(
     if !segments.is_empty() {
         details.push(format!("Segmentos: {}", segments.join(", ")));
     }
+    if truncated {
+        details.push(format!(
+            "Se muestran {} de {} segmentos.",
+            segments.len(),
+            total_segments
+        ));
+    }
+
+    let segment_text = if truncated {
+        format!("{} de {} segmentos", segments.len(), total_segments)
+    } else {
+        count_label(segments.len(), "segmento", "segmentos")
+    };
+    let show_segments = !segments.is_empty() || truncated;
 
     let text = if sections.is_empty() {
-        count_label(segments.len(), "segmento", "segmentos")
-    } else if segments.is_empty() {
-        count_label(sections.len(), "sección", "secciones")
-    } else {
+        segment_text
+    } else if show_segments {
         format!(
             "{}, {}",
             count_label(sections.len(), "sección", "secciones"),
-            count_label(segments.len(), "segmento", "segmentos")
+            segment_text
         )
+    } else {
+        count_label(sections.len(), "sección", "secciones")
     };
 
     (text, details.join("\n"))
@@ -773,12 +793,21 @@ fn show_required_libraries(ui: &mut egui::Ui, headers: &HeadersReport) {
     let Some(elf) = &headers.elf else {
         return;
     };
-    if elf.needed_libraries.is_empty() {
+    if elf.needed_libraries.is_empty() && !elf.needed_libraries_truncated {
         return;
     }
 
     ui.horizontal_wrapped(|ui| {
-        ui.weak("Bibliotecas requeridas:");
+        let label = if elf.needed_libraries_truncated {
+            format!(
+                "Bibliotecas requeridas ({} de {}):",
+                elf.needed_libraries.len(),
+                elf.total_needed_libraries
+            )
+        } else {
+            String::from("Bibliotecas requeridas:")
+        };
+        ui.weak(label);
         for library in &elf.needed_libraries {
             ui.monospace(library);
         }

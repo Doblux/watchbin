@@ -2,16 +2,22 @@ use crate::app::AnalysisState;
 use crate::static_analysis::StaticReport;
 use eframe::egui::{self, Align, Layout};
 
-pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport) {
+pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, busy: bool) {
     ui.horizontal(|ui| {
-        match state {
-            AnalysisState::Idle => ui.label("Listo"),
-            AnalysisState::Hashing => ui.label("Calculando hashes..."),
-            AnalysisState::HashesReady => ui.label("Hashes calculados"),
-            AnalysisState::Error(message) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Error: {message}"))
-            }
-        };
+        if let AnalysisState::Error(message) = state {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Error: {message}"));
+        } else if busy {
+            ui.label("Analizando...");
+        } else {
+            match state {
+                AnalysisState::Hashing => {
+                    ui.label("Calculando hashes...");
+                }
+                _ => {
+                    ui.label("Listo");
+                }
+            };
+        }
 
         if let Some(info) = &report.file_info {
             ui.separator();
