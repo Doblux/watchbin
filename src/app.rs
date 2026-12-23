@@ -10,16 +10,43 @@ use std::path::{Path, PathBuf};
 const MAX_EVENTS_PER_JOB_FRAME: usize = 64;
 
 /// Estado del ciclo de análisis en la aplicación.
+///
+/// Qué representa: el estado visible del ciclo de análisis de la aplicación.
+///
+/// Transiciones permitidas:
+/// - De `Idle` a `Hashing` al pedir un análisis con una ruta que se puede abrir.
+/// - De `Idle` a `Error` al pedir un análisis sin ruta.
+/// - De `Hashing` a `HashesReady` cuando termina el job de hashes.
+/// - De `Hashing` a `Error` si el job de hashes falla.
+/// - Cualquier variante a `Idle` al seleccionar archivo, editar la ruta o reiniciar.
+///
+/// Transiciones prohibidas:
+/// - De `Error` a `HashesReady` sin un análisis nuevo.
+/// - Aceptar el resultado de un job de otra generación.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AnalysisState {
+    /// no hay trabajo ni resultado; no lleva datos.
     #[default]
     Idle,
+    /// hay un análisis en curso (incluye jobs de cabeceras, strings o entropía en paralelo); no lleva datos.
     Hashing,
+    /// los hashes ya se calcularon; puede haber otros jobs todavía corriendo.
     HashesReady,
+    /// el último intento falló; el texto es un mensaje ya formateado para mostrar.
     Error(String),
 }
 
 /// API interna de coordinación entre consumidores (UI, CLI, tests) y análisis estático.
+///
+/// Qué representa: el estado de negocio dueño del reporte, de la ruta activa y de los cuatro jobs en background.
+///
+/// Invariante de representación:
+/// 1. `generation` solo crece (con wrapping de `u64`) y cambia únicamente en `reset_analysis`.
+/// 2. Todo job guardado se lanzó con la `generation` vigente en el momento de lanzarlo.
+/// 3. Hay como máximo un job de cada tipo guardado.
+/// 4. Si hay jobs corriendo, `active_path` es `Some`.
+/// 5. `report` corresponde a `active_path` o está en su valor por defecto.
+/// 6. `drain_exhausted` refleja solamente el último llamado a `poll`.
 #[derive(Default)]
 pub struct WatchbinApp {
     path_input: String,
@@ -37,14 +64,17 @@ pub struct WatchbinApp {
 }
 
 impl WatchbinApp {
+    /// Consulta sin efecto. `has_path` es verdadero si hay ruta seleccionada o texto no vacío; no garantiza que la ruta exista.
     pub fn state(&self) -> &AnalysisState {
         &self.state
     }
 
+    /// Consulta sin efecto. `has_path` es verdadero si hay ruta seleccionada o texto no vacío; no garantiza que la ruta exista.
     pub fn report(&self) -> &StaticReport {
         &self.report
     }
 
+    /// Consulta sin efecto: devuelve verdadero si hay estado `Hashing` o algún job guardado.
     pub fn is_busy(&self) -> bool {
         matches!(self.state, AnalysisState::Hashing)
             || self.headers_job.is_some()
@@ -54,24 +84,34 @@ impl WatchbinApp {
 
     /// El último `poll` cortó un backlog por el tope del frame; la UI debería
     /// repintar de inmediato en vez de esperar el próximo intervalo.
+    /// Consulta sin efecto: devuelve `drain_exhausted`. Solo tiene sentido inmediatamente después de `poll`.
     pub fn needs_immediate_repaint(&self) -> bool {
         self.drain_exhausted
     }
 
+    /// Consulta sin efecto. `has_path` es verdadero si hay ruta seleccionada o texto no vacío; no garantiza que la ruta exista.
     pub fn path_text(&self) -> &str {
         &self.path_input
     }
 
+    /// Consulta sin efecto. `has_path` es verdadero si hay ruta seleccionada o texto no vacío; no garantiza que la ruta exista.
     pub fn has_path(&self) -> bool {
         self.selected_path.is_some() || !self.path_input.trim().is_empty()
     }
 
+    /// Consulta sin efecto. `has_path` es verdadero si hay ruta seleccionada o texto no vacío; no garantiza que la ruta exista.
     #[cfg(test)]
     pub fn selected_path(&self) -> Option<&std::path::Path> {
         self.selected_path.as_deref()
     }
 
     /// Selecciona un archivo mediante `PathBuf` (preserva rutas no-UTF8) y reinicia el análisis.
+    /// - Requiere: nada.
+    /// - Asegura: actualizan la entrada visible y llaman a `reset_analysis`. `select_file` conserva el `PathBuf` original; `set_path_text` lo invalida.
+    /// - Modifica: `path_input`, `selected_path` y todo lo que reinicia `reset_analysis`.
+    /// - Puede pasar: que el texto mostrado no represente rutas no UTF-8; el `PathBuf` original se conserva mientras no se edite.
+    /// - No puede pasar: analizar un archivo mientras se edita la ruta.
+    /// - Invariante: lo establece.
     pub fn select_file(&mut self, path: PathBuf) {
         self.path_input = path.display().to_string();
         self.selected_path = Some(path);
@@ -79,6 +119,12 @@ impl WatchbinApp {
     }
 
     /// Actualiza la ruta editada manualmente, invalida el `PathBuf` previo y cancela trabajos activos.
+    /// - Requiere: nada.
+    /// - Asegura: actualizan la entrada visible y llaman a `reset_analysis`. `select_file` conserva el `PathBuf` original; `set_path_text` lo invalida.
+    /// - Modifica: `path_input`, `selected_path` y todo lo que reinicia `reset_analysis`.
+    /// - Puede pasar: que el texto mostrado no represente rutas no UTF-8; el `PathBuf` original se conserva mientras no se edite.
+    /// - No puede pasar: analizar un archivo mientras se edita la ruta.
+    /// - Invariante: lo establece.
     pub fn set_path_text(&mut self, text: impl Into<String>) {
         self.path_input = text.into();
         self.selected_path = None;
@@ -86,6 +132,12 @@ impl WatchbinApp {
     }
 
     /// Valida la ruta e inicia el cálculo de hashes sobre el archivo resuelto.
+    /// - Requiere: nada; si no hay ruta, se informa el error.
+    /// - Asegura: reinicia el estado, incrementa la generación, lanza `HashJob`, `HeadersJob`, `StringsJob` y `EntropyJob` con la misma generación y pasa a `Hashing`. Si la ruta no existe o no es archivo regular, pasa a `Error` y no deja jobs activos.
+    /// - Modifica: `report`, jobs, `active_path`, `state`, `headers_config` y `generation` (por el reinicio).
+    /// - Puede pasar: que `HashJob::spawn` falle por I/O; que los jobs de cabeceras, strings o entropía fallen al abrir y dejen su error en el reporte.
+    /// - No puede pasar: leer la muestra dentro del hilo de UI; el parseo ocurre en los workers.
+    /// - Invariante: lo establece al reiniciar y lanzar.
     pub fn analyze(&mut self) {
         let Some(path) = self.resolve_path() else {
             self.reset_analysis();
@@ -111,6 +163,12 @@ impl WatchbinApp {
     }
 
     /// Avanza el trabajo en curso sin bloquear. Devuelve `true` mientras siga pendiente.
+    /// - Requiere: ejecutarse desde el hilo de UI, una vez por frame.
+    /// - Asegura: resetea `drain_exhausted`, avanza los cuatro jobs como mucho 64 eventos cada uno y devuelve verdadero si alguno sigue pendiente. Si algún job agotó el presupuesto, deja `drain_exhausted` en verdadero.
+    /// - Modifica: `report`, jobs y `drain_exhausted`.
+    /// - Puede pasar: que un job con backlog tarde varios frames en entregar `Finished`; la UI pide repintado inmediato cuando `needs_immediate_repaint` es verdadero.
+    /// - No puede pasar: bloquear esperando eventos; cada lectura del canal es `try_recv`.
+    /// - Invariante: lo conserva porque solo aplica resultados de la generación vigente.
     pub fn poll(&mut self) -> bool {
         self.drain_exhausted = false;
         let hash_pending = self.poll_hash_job();
@@ -160,6 +218,7 @@ impl WatchbinApp {
         }
     }
 
+    // DISCREPANCIA: src/app.rs, poll_headers_job y HeadersTables. El estado de cada tabla se calcula con self.headers_config, no con la configuración que efectivamente usó el job. Hoy coincide porque cada cambio de configuración relanza el job, pero no está garantizado por los tipos.
     fn poll_headers_job(&mut self) -> bool {
         let Some(mut job) = self.headers_job.take() else {
             return false;
@@ -211,6 +270,12 @@ impl WatchbinApp {
     }
 
     /// Carga o amplía una tabla de cabeceras del archivo actual, en segundo plano.
+    /// - Requiere: `active_path` con la ruta actual para que haga algo.
+    /// - Asegura: ajusta la configuración de cabeceras (habilita imports o exports la primera vez, o duplica el tope correspondiente) y relanza `HeadersJob` con la generación vigente. Si no hay ruta, no hace nada.
+    /// - Modifica: `headers_config`, `headers_job`, `report.headers_progress` y `report.headers_error`.
+    /// - Puede pasar: que el nuevo job falle al abrir y quede el error en el reporte.
+    /// - No puede pasar: aplicar el resultado del job anterior, porque al reemplazarlo se suelta su canal.
+    /// - Invariante: lo conserva porque no cambia la generación.
     pub fn load_headers_table(&mut self, table: HeadersTable) {
         let Some(path) = self.active_path.clone() else {
             return;
@@ -330,6 +395,7 @@ impl WatchbinApp {
         true
     }
 
+    /// Consulta sin efecto: prefiere `selected_path`; si no, convierte la entrada recortada a `PathBuf`. No valida que exista.
     fn resolve_path(&self) -> Option<PathBuf> {
         if let Some(path) = &self.selected_path {
             return Some(path.clone());
@@ -339,6 +405,12 @@ impl WatchbinApp {
         (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
     }
 
+    /// - Requiere: nada.
+    /// - Asegura: deja `report` por defecto, suelta los cuatro jobs (lo que activa su cancelación), borra `active_path`, reinicia `headers_config`, pasa a `Idle` e incrementa la generación.
+    /// - Modifica: todos los campos de jobs, reporte, ruta, configuración, estado y generación.
+    /// - Puede pasar: que los hilos cancelados terminen poco después; no se espera su finalización.
+    /// - No puede pasar: aceptar después un evento de un job soltado, porque su receptor ya no existe.
+    /// - Invariante: lo establece.
     fn reset_analysis(&mut self) {
         // Dropear los jobs activos activa sus banderas cooperativas de cancelación.
         self.job = None;
@@ -354,6 +426,7 @@ impl WatchbinApp {
     }
 }
 
+/// Qué representa: el resultado de drenar eventos de un job en un frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrainOutcome {
     /// No quedan eventos por ahora; el job sigue pendiente.
@@ -366,6 +439,12 @@ enum DrainOutcome {
 
 /// Drena como máximo [`MAX_EVENTS_PER_JOB_FRAME`] eventos.
 /// `handle` devuelve `true` cuando el evento es terminal.
+/// - Requiere: `next` devuelve `None` cuando no hay eventos; `handle` devuelve verdadero solo para el evento terminal.
+/// - Asegura: llama a `handle` como máximo 64 veces; se detiene apenas `handle` devuelve verdadero o `next` devuelve `None`.
+/// - Modifica: lo que consuma `next` y lo que mute `handle`.
+/// - Puede pasar: devolver `BudgetExhausted` si los 64 eventos fueron no terminales.
+/// - No puede pasar: panic propio; procesar más de 64 eventos.
+/// - Invariante: no aplica.
 fn drain_bounded_events<T>(
     mut next: impl FnMut() -> Option<T>,
     mut handle: impl FnMut(T) -> bool,
@@ -383,6 +462,12 @@ fn drain_bounded_events<T>(
     DrainOutcome::BudgetExhausted
 }
 
+/// - Requiere: nada.
+/// - Asegura: devuelve `NotRequested` si no se pidió la tabla; `Partial` si se pidió y está truncada; `Complete` si se pidió y no lo está.
+/// - Modifica: nada.
+/// - Puede pasar: clasificar como `Partial` un pedido que falló, porque el error también deja la tabla incompleta.
+/// - No puede pasar: devolver `Complete` para una tabla no pedida.
+/// - Invariante: no aplica.
 fn table_state(requested: bool, truncated: bool) -> HeadersTableState {
     if !requested {
         HeadersTableState::NotRequested

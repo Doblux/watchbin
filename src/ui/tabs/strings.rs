@@ -2,6 +2,12 @@ use crate::static_analysis::{StaticReport, StringEncoding, StringFinding, String
 use crate::ui::UiState;
 use eframe::egui;
 
+/// - Requiere: nada.
+/// - Asegura: dibuja filtros; si no hay reporte limpia la caché y muestra progreso, error o pendiente; si hay reporte, muestra advertencias, contadores y la lista virtualizada de índices filtrados.
+/// - Modifica: `ui_state.strings_filter`, `ui_state.strings_min_len` y la caché.
+/// - Puede pasar: que un reporte nuevo con las mismas estadísticas reutilice índices viejos si nunca se dibujó el estado `None` intermedio.
+/// - No puede pasar: panic por índices fuera de rango; usa `get`.
+/// - Invariante: lo conserva.
 pub fn show(ui: &mut egui::Ui, report: &StaticReport, ui_state: &mut UiState) {
     ui.heading("Strings");
     ui.add_space(6.0);
@@ -84,7 +90,14 @@ pub fn show(ui: &mut egui::Ui, report: &StaticReport, ui_state: &mut UiState) {
         });
 }
 
+// DISCREPANCIA: src/ui/mod.rs, StringsFilterCache, y src/ui/tabs/strings.rs, filtered_indices. La clave de la caché usa largo y estadísticas del reporte, no su generación. AGENTS.md, sección 7, dice explícitamente que la clave del reporte es la generación, no el largo. Hoy funciona porque la pestaña limpia la caché cuando el reporte pasa por None, pero la identidad del reporte no está en la clave.
 /// Recalcula los índices filtrados solo si cambió el filtro o el reporte.
+/// - Requiere: un reporte y el estado de UI.
+/// - Asegura: si la clave cambió (o la caché es inválida), recalcula los índices de los hallazgos que cumplen largo mínimo y filtro; si no, reutiliza los índices. La comparación del filtro se hace en minúsculas.
+/// - Modifica: la caché.
+/// - Puede pasar: que dos reportes distintos con igual cantidad y estadísticas compartan caché; la clave no incluye la identidad del reporte.
+/// - No puede pasar: devolver índices fuera del rango del reporte actual, porque se recalcula por longitud.
+/// - Invariante: lo conserva.
 fn filtered_indices<'state>(
     strings: &StringsReport,
     ui_state: &'state mut UiState,
@@ -124,6 +137,7 @@ fn filtered_indices<'state>(
     &cache.indices
 }
 
+/// Consulta sin efecto: arman el tooltip con codificación, offset, largo, apariciones, truncamiento y razones de las señales, o traducen la codificación.
 fn finding_tooltip(finding: &StringFinding) -> String {
     let mut tooltip = format!(
         "{} · offset 0x{:x} · {} bytes · {} aparición{}",
@@ -143,6 +157,7 @@ fn finding_tooltip(finding: &StringFinding) -> String {
     tooltip
 }
 
+/// Consulta sin efecto: arman el tooltip con codificación, offset, largo, apariciones, truncamiento y razones de las señales, o traducen la codificación.
 fn encoding_label(encoding: StringEncoding) -> &'static str {
     match encoding {
         StringEncoding::Ascii => "ASCII",

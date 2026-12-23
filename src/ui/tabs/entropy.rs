@@ -8,6 +8,12 @@ use eframe::egui;
 const CHART_HEIGHT: f32 = 160.0;
 const MAX_TABLE_ROWS: usize = 500;
 
+/// - Requiere: nada.
+/// - Asegura: muestra progreso, error o el reporte con tarjetas, notas, gráfico, filtro y tabla acotada.
+/// - Modifica: `ui_state.entropy_only_high`.
+/// - Puede pasar: que la tabla muestre hasta 500 ventanas.
+/// - No puede pasar: panic; leer la muestra.
+/// - Invariante: no aplica.
 pub fn show(
     ui: &mut egui::Ui,
     state: &AnalysisState,
@@ -53,6 +59,12 @@ pub fn show(
         });
 }
 
+/// - Requiere: nada.
+/// - Asegura: dibuja una barra con fracción acotada entre 0 y 1 y texto de bytes y ventanas.
+/// - Modifica: el layout.
+/// - Puede pasar: que sin total conocido la fracción sea cero.
+/// - No puede pasar: dividir por cero; panic.
+/// - Invariante: no aplica.
 fn show_progress(ui: &mut egui::Ui, progress: &EntropyProgress) {
     let fraction = match progress.total_bytes {
         Some(total) if total > 0 => (progress.bytes_scanned as f32 / total as f32).clamp(0.0, 1.0),
@@ -68,6 +80,12 @@ fn show_progress(ui: &mut egui::Ui, progress: &EntropyProgress) {
     )));
 }
 
+/// - Requiere: nada.
+/// - Asegura: muestra tarjetas con global, promedio, máximo, densas, umbral, evaluación y bytes; notas, advertencias, gráfico, filtro y tabla.
+/// - Modifica: `ui_state.entropy_only_high`.
+/// - Puede pasar: que el texto de truncamiento aparezca cuando corresponde.
+/// - No puede pasar: panic.
+/// - Invariante: no aplica.
 fn show_report(ui: &mut egui::Ui, entropy: &EntropyReport, ui_state: &mut UiState) {
     ui.horizontal_wrapped(|ui| {
         stat_card(
@@ -189,6 +207,7 @@ fn show_report(ui: &mut egui::Ui, entropy: &EntropyReport, ui_state: &mut UiStat
     }
 }
 
+/// Consultas con efecto de dibujo o traducción: la primera dibuja una tarjeta; la segunda traduce la evaluación a texto.
 fn stat_card(ui: &mut egui::Ui, title: &str, value: &str) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_min_width(130.0);
@@ -199,6 +218,7 @@ fn stat_card(ui: &mut egui::Ui, title: &str, value: &str) {
     });
 }
 
+/// Consultas con efecto de dibujo o traducción: la primera dibuja una tarjeta; la segunda traduce la evaluación a texto.
 fn assessment_label(assessment: EntropyAssessment) -> &'static str {
     match assessment {
         EntropyAssessment::Empty => "Sin datos",
@@ -209,6 +229,12 @@ fn assessment_label(assessment: EntropyAssessment) -> &'static str {
 }
 
 /// Gráfico de barras con el pico de cada grupo de ventanas y la línea del umbral.
+/// - Requiere: nada.
+/// - Asegura: dibuja una barra por grupo de ventanas (muestreando según el ancho) con el pico del grupo, y una línea en el umbral.
+/// - Modifica: el layout y el painter.
+/// - Puede pasar: que con muchas ventanas se agrupen y se pierda detalle.
+/// - No puede pasar: panic con una ventana vacía o un ancho mínimo; divide por cantidades mayores que cero.
+/// - Invariante: no aplica.
 fn draw_chart(ui: &mut egui::Ui, windows: &[EntropyWindow], threshold: f64) {
     let desired = egui::vec2(ui.available_width().max(1.0), CHART_HEIGHT);
     let (response, painter) = ui.allocate_painter(desired, egui::Sense::hover());

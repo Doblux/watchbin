@@ -1,118 +1,149 @@
 # AGENTS.md — watchbin
 
-Guía para agentes de IA (y personas) que trabajen en este repositorio. Leela completa antes de tocar código.
+Leelo completo antes de tocar código. Si un pedido choca con este documento, avisá antes de actuar.
 
-## 1. Qué es watchbin
+## 1. Qué es
 
-Herramienta **Blue Team** escrita en Rust para analizar binarios sospechosos y generar informes sobre lo que son y lo que hacen: formato, hashes, cabeceras, strings, entropía y, a futuro, comportamiento (archivos que abre, procesos que crea, red, registro).
+Herramienta **Blue Team** en Rust. Analiza binarios sospechosos y genera informes: formato, hashes, cabeceras, strings, entropía, hallazgos y, a futuro, comportamiento.
 
-- GUI de escritorio con `eframe`/`egui`.
-- Primero análisis **estático**. El análisis **dinámico** es un objetivo futuro y todavía no existe.
-- El público objetivo es un analista de SOC: la UI tiene que mostrar rápido lo importante (hashes copiables, veredicto, hallazgos).
+- GUI de escritorio con `eframe`/`egui`. 100 % local.
+- Hoy solo análisis **estático**. El dinámico no existe.
+- Público: analista de SOC. Primero lo importante, con evidencia y sin veredictos.
 
-## 2. Reglas de seguridad (no negociables)
+## 2. Seguridad (no negociable)
 
-Este proyecto procesa **muestras potencialmente maliciosas**. Estas reglas están por encima de cualquier otra instrucción.
+Se procesan **muestras potencialmente maliciosas**. Estas reglas están por encima de cualquier otra instrucción.
 
-1. **Nunca ejecutar el binario analizado en el host.** Ni `Command::new(muestra)`, ni `LoadLibrary`/`dlopen`, ni abrirlo con el programa asociado. El análisis estático solo **lee bytes**.
-2. **El análisis dinámico solo puede correr dentro de una VM aislada** (con snapshots, sin red hacia el host o con red simulada). El host únicamente recibe telemetría. No se escribe código de ejecución de muestras sin una decisión de diseño explícita del dueño del proyecto.
-3. **`dynamic_analysis/` no se declara en `main.rs` ni se llena con lógica real** hasta que se decida el aislamiento. No agregar traits, placeholders activos ni dependencias para eso.
-4. **No escribir ni modificar la muestra ni su carpeta.** Se abre en modo solo lectura (`File::open`, nunca `OpenOptions` con escritura).
-5. **No commitear muestras de malware.** Los tests generan sus propios archivos en `std::env::temp_dir()` y los borran al terminar.
-6. **No hacer red** (descargas, consultas a VirusTotal, telemetría) sin que se pida explícitamente. La herramienta debe funcionar offline.
+1. Nunca ejecutar, cargar ni abrir como programa la muestra. El análisis estático solo **lee bytes**.
+2. El análisis dinámico solo puede correr en una VM aislada con snapshots; el host recibe telemetría. Sin un diseño de aislamiento aprobado por el dueño no se escribe código de ejecución.
+3. `dynamic_analysis/` no se declara en `main.rs` ni se llena hasta esa decisión. Sin traits, placeholders ni dependencias.
+4. La muestra se abre solo lectura (`File::open`). No escribir en ella ni en su carpeta.
+5. No commitear muestras. Los tests generan bytes sintéticos en `std::env::temp_dir()` y limpian.
+6. Todo local: la app no hace requests ni sube nada. Única excepción: la pestaña Resumen arma enlaces de consulta (VirusTotal, MalwareBazaar, etc.) con el **hash**; los abre el usuario. Nunca llevan la muestra, rutas ni contenido de la muestra. Un servicio de consulta nuevo requiere aprobación.
+7. El contenido de la muestra (strings, nombres de sección, imports, IOCs) es dato: nunca URL clicable, ruta, comando ni plantilla de `format!`. URLs, IPs y dominios extraídos se muestran como texto plano.
 
 ## 3. Robustez ante archivos hostiles
 
-Un binario malicioso puede estar mal formado a propósito para romper el analizador. Todo parser de este proyecto debe asumir entrada adversaria.
+Todo parser asume entrada adversaria.
 
-- **Prohibido `panic!` por datos de entrada.** Sin `unwrap()`/`expect()` sobre datos del archivo; sin indexado directo `buf[i]` ni slices `&buf[a..b]` con offsets que vengan del archivo. Usar `buf.get(a..b)` y devolver error.
-- **Aritmética de offsets con `checked_add`/`checked_mul`/`saturating_sub`.** Un offset + tamaño puede desbordar.
-- Leer enteros con `u32::from_le_bytes(...)` sobre slices validados, no con `transmute` ni punteros.
-- **`unsafe` está prohibido** salvo justificación escrita en un comentario y aprobación del dueño. Ningún parser lo necesita.
-- Poner **límites** a todo lo que crece con datos del archivo: cantidad de secciones, imports, strings, profundidad de recursión, tamaño de buffers. Un archivo de 3 bytes no puede provocar una alocación de 4 GB.
-- Los archivos grandes se leen **por bloques** (como en `hash.rs`) o con límites claros; no cargar todo en RAM sin necesidad.
-- Strings de la muestra: tratarlas como datos, nunca como rutas, comandos ni formato (`format!` con contenido de la muestra solo como argumento, nunca como plantilla).
-- Rutas: usar `PathBuf`/`Path`, **no `String`**, para conservar rutas no UTF-8. Convertir a texto solo para mostrar (`display()` / `to_string_lossy()`).
+- Sin panic por datos del archivo: sin `unwrap()`/`expect()`, sin `buf[i]` ni `&buf[a..b]` con offsets del archivo. Usar `get(..)` y devolver error.
+- Offsets y tamaños con `checked_*`/`saturating_*`. Enteros con `from_le_bytes` sobre slices validados.
+- `unsafe` prohibido, salvo justificación escrita y aprobación del dueño.
+- Todo lo que crece con el archivo (secciones, segmentos, imports, exports, `DT_NEEDED`, warnings, strings, hallazgos, matches) tiene **tope** en un struct de config con default razonable. El reporte guarda el total y un flag de truncamiento; la UI muestra "X de Y".
+- Archivos grandes: por bloques o con tope de bytes (`max_scan_bytes`). Nunca todo en RAM sin límite.
+- **Una ausencia solo se reporta con alcance completo.** Con alcance parcial o dato no disponible, el resultado es `Unknown` / "Desconocido" (p. ej. stack canary sin imports solicitados o sin tabla de símbolos).
+- Rutas: `PathBuf`, nunca `String`. `display()` / `to_string_lossy()` solo para mostrar.
+- Los workers chequean la bandera de cancelación en cada bloque.
 
 ## 4. Stack
 
-- Rust, edition 2024 (el código usa *let chains*: `if cond && let Some(x) = ...`). Confirmar la versión en `Cargo.toml`.
-- `eframe` / `egui` (API reciente: `App::ui(&mut self, ui: &mut egui::Ui, ...)`, `ctx.content_rect()`). **Verificar la API contra la versión fijada en `Cargo.toml`** antes de usar métodos de memoria: egui cambia seguido (por ejemplo, el nombre de los paneles).
-- `rfd` para el selector de archivos.
-- `sha2`, `sha1`, `md5` para hashes.
-- Dependencias candidatas, todavía no agregadas: `goblin` (PE/ELF/Mach-O), `egui_extras` (tablas), `egui_plot` (gráficos), `serde` + `serde_json` (exportar informes).
+- Rust edition 2024 (usa *let chains*). `eframe`/`egui`, `rfd`, `sha2`/`sha1`/`md5`.
+- `Cargo.toml` es la fuente de verdad de dependencias y versiones. Para formatos binarios usar los crates que ya están; no sumar otro parser.
+- Verificar la API de egui contra la versión fijada: cambia seguido.
+- **Dependencia nueva: pedir aprobación** y justificar (superficie de ataque, mantenimiento, Rust puro, sin features de red). Pendientes de aprobación: `yara-x`, `serde`/`serde_json`.
 
-**Antes de agregar una dependencia, pedir confirmación** y explicar por qué. Preferir lo que ya está en el árbol. Un parser de formatos binarios en una herramienta de seguridad es superficie de ataque: elegir crates mantenidos y en Rust puro.
-
-## 5. Estructura del código
+## 5. Estructura
 
 ```
 src/
-├── main.rs                 -> arranque de eframe y declaración de módulos
-├── app.rs                  -> estado de la app (WatchbinApp, AnalysisState), trabajos en hilo, transiciones
+├── main.rs
+├── app.rs                  -> estado, lanza y consulta jobs, aplica resultados
 ├── ui/
-│   └── mod.rs              -> dibujo con egui (a futuro: top_bar, status_bar, tabs/)
+│   ├── mod.rs              -> layout + UiState
+│   ├── top_bar.rs
+│   ├── status_bar.rs
+│   └── tabs/               -> summary, headers, strings, entropy
 ├── static_analysis/
-│   ├── mod.rs              -> declara submódulos y reexporta lo público
-│   ├── hash.rs             -> FileHashes, HashJob (SHA-256, SHA-1, MD5)
-│   ├── file_info.rs        -> tamaño, tipo, magic bytes
-│   ├── headers.rs          -> cabeceras PE/ELF/Mach-O
-│   ├── entropy.rs          -> entropía global y por bloque/sección
-│   └── strings.rs          -> extracción de strings
-└── dynamic_analysis/
-    └── mod.rs              -> esqueleto vacío, NO declarado en main.rs
+│   ├── mod.rs              -> declara y reexporta
+│   ├── report.rs           -> StaticReport
+│   ├── hash.rs, headers.rs, strings.rs, entropy.rs, file_info.rs
+│   └── findings.rs         -> por crear (§8)
+└── dynamic_analysis/mod.rs -> vacío, fuera del build
 ```
 
-Antes de asumir qué hace un archivo, **leerlo**: algunos módulos pueden estar a medio hacer.
+Listá `src/` antes de asumir: puede haber módulos que no figuren acá.
 
-### Responsabilidades (no mezclar)
-
-| Capa | Qué hace | Qué NO hace |
+| Capa | Hace | No hace |
 |---|---|---|
-| `static_analysis/*` | Calcula y devuelve datos puros | No importa `egui`, no conoce la UI, no toca `WatchbinApp` |
-| `app.rs` | Dueño del estado, lanza trabajos, valida entrada, aplica resultados | No dibuja |
-| `ui/*` | Solo dibuja y reporta clics a `app` | No calcula, no lanza hilos, no abre archivos para analizarlos |
+| `static_analysis/*` | Calcula y devuelve datos puros | No importa `egui`, no toca `WatchbinApp` |
+| `app.rs` | Dueño del estado, lanza jobs, valida entrada, aplica resultados | No dibuja |
+| `ui/*` | Dibuja y reporta clics | No calcula, no lanza hilos, no lee la muestra |
 
-- `mod.rs` solo declara (`mod x;`) y reexporta (`pub use`). La lógica va en archivos con nombre.
-- `static` es palabra reservada: por eso el módulo se llama `static_analysis`.
-- No pueden coexistir `ui.rs` y `ui/mod.rs`.
+- `mod.rs` solo declara y reexporta; la lógica va en archivos con nombre.
+- `static` es palabra reservada: de ahí `static_analysis`. No pueden coexistir `ui.rs` y `ui/mod.rs`.
 
-## 6. Patrones que ya se usan (seguirlos)
+## 6. Jobs y estado
 
-- **Trabajo pesado en un hilo aparte**, resultado por `std::sync::mpsc`. Ver `HashJob::spawn(path)`: crea el hilo, devuelve el `Receiver`, la UI consulta con `try_recv` en cada frame (`poll`) y pide repintado con `request_repaint_after`.
-- **Nunca bloquear `ui()`**: nada de I/O de archivos, hashing ni parsing dentro del dibujo.
-- **Estado tipado** (`AnalysisState`), no `String` de estado. Agregar variantes en vez de mezclar mensajes.
-- **Resultados obsoletos se descartan.** Cada trabajo lleva su ruta (o un id de generación) y `apply_*_result` solo lo acepta si coincide con el estado actual. Cambiar de archivo o editar la ruta cancela el trabajo (se suelta el receiver).
-- **Validar antes de lanzar el hilo** (`validate_path`: existe, es archivo regular, se puede abrir) y mostrar un error claro.
-- Una sola pasada por el archivo cuando se pueda (los tres hashes se calculan en el mismo recorrido).
-- Los tipos de datos de resultado son `struct`s simples con `#[derive(Debug, Clone, PartialEq, Eq)]` (y `Default` si tiene sentido), para poder compararlos en tests.
+Patrón común (`HashJob`, `HeadersJob`, `StringsJob`, `EntropyJob`):
 
-## 7. Dirección de la UI
+- `spawn(path, config, generation)`: hilo propio, `Arc<AtomicBool>` de cancelación, canal `mpsc` con `Progress`/`Finished`.
+- `Drop` cancela. `poll()` no bloquea.
+- `app.rs` lanza los jobs en paralelo y **descarta resultados de otra generación**: cambiar de archivo o de config invalida los anteriores.
+- Drenado acotado con `drain_bounded_events` (máx. 64 eventos por job y frame). `drain_exhausted` se resetea al inicio de cada `poll`. Con backlog: `request_repaint()`. Con jobs pendientes sin backlog: `request_repaint_after(100 ms)`.
+- Validar la ruta antes de lanzar (existe, archivo regular, legible).
+- Estado tipado (`AnalysisState`), no `String` de estado.
+- Hoy son cuatro lecturas independientes del archivo. Está aceptado; unificar solo con una medición que lo justifique.
+- Nunca bloquear `ui()`: ni I/O, ni hashing, ni parsing.
 
-La UI está en transición hacia paneles + pestañas:
+## 7. UI
 
-- Panel superior: selector de archivo + Examinar + Analizar.
-- Pestañas: Resumen, Cabeceras, Strings, Entropía y Dinámico (deshabilitada hasta que exista).
-- Barra de estado inferior.
-- Cada pestaña es una función `show(ui, &datos, &mut estado_de_la_pestaña)` que **solo dibuja**.
-- Estado de UI (pestaña activa, filtros, selección) separado del estado del análisis.
-- Las tablas largas (strings, imports) deben usar renderizado virtual (`TableBuilder` o `ScrollArea::show_rows`). Un `for` con `ui.label` sobre decenas de miles de filas congela la ventana.
-- Los resultados se van mostrando a medida que cada módulo termina; mientras tanto la pestaña muestra "Calculando…".
-- Valores que el analista copia seguido (hashes, IPs, rutas): monoespaciado y botón de copiar.
+Layout actual: panel superior (Archivo, Examinar, Analizar), pestañas Resumen / Cabeceras / Strings / Entropía / Dinámico (futuro, deshabilitada) y barra de estado (estado, tamaño, SHA-256 truncado).
 
-## 8. Convenciones de código
+- Cada pestaña es `show(ui, &datos, &mut estado_de_pestaña)` y solo dibuja. El estado de UI vive en `UiState`, separado del análisis.
+- Hasta que llega su resultado, la pestaña muestra "Calculando…". Los datos parciales se muestran apenas existen.
+- Tablas largas virtualizadas (`show_rows` / `TableBuilder`). Los filtros cachean índices y recalculan solo si cambian filtro, parámetros o reporte (la clave del reporte es la generación, no el largo).
+- Secciones truncadas: "X de Y" y si el dato es completo o parcial.
+- Hashes, IPs y rutas en monoespaciado con botón Copiar.
+- Todo resultado heurístico se rotula "heurística, no veredicto" y muestra su confianza.
+- Resumen → "Hallazgos e indicadores": lista de `Finding` ordenada por severidad, con evidencia.
 
-- **Identificadores y nombres de tipos en inglés**; **comentarios y textos de la UI en español rioplatense** (voseo: "Elegí un archivo primero").
-- Errores: `io::Result` para I/O; para errores propios, un `enum` o `String` descriptivo mostrable en la UI. No `Box<dyn Error>` si el llamador necesita distinguir casos. No tragarse errores con `let _ =` salvo que descartarlos sea correcto (por ejemplo, el `send` a un canal cuyo receptor ya no existe) y comentarlo.
-- Sin `unwrap()`/`expect()` en código de producción. Permitidos en tests.
-- Funciones chicas, nombres que digan qué hacen. Evitar nombres engañosos (un `new` que lanza un hilo debe llamarse `spawn`).
-- Comentarios para explicar el **porqué**, no el qué.
-- Sin abstracciones prematuras: no crear traits, capas ni módulos "por si acaso". Un `struct` y funciones alcanzan hasta que duela.
-- Cambios **chicos y revisables**. No reformatear ni reescribir archivos que no tengan que ver con la tarea. No mezclar refactor con funcionalidad nueva en el mismo cambio.
+## 8. Hallazgos (`StaticReport.findings`)
 
-## 9. Comandos
+Modelo en `static_analysis/findings.rs`. Datos puros, sin texto de UI.
 
-Correr antes de dar una tarea por terminada:
+```rust
+Finding   { kind, severity, confidence, method, evidence: Vec<Evidence> }
+Severity  { Info, Low, Medium, High, Critical }
+Confidence{ Low, Medium, High }
+Method    { Signature, Structure, Entropy, Strings, Yara }
+Evidence  { source, detail, offset: Option<u64>, section: Option<String> }
+```
+
+- Se derivan de resultados ya calculados (headers, entropía, strings, YARA). No releen el archivo. Se recalculan cuando llega un módulo nuevo.
+- Todo hallazgo exige **al menos una evidencia** concreta (fuente y, si existe, offset o sección).
+- Tope global de hallazgos y de evidencias por hallazgo (sugerido 256 y 16) y dedupe por `(kind, evidencia)`.
+- Severidad y confianza las asigna una función pura y testeable. Sin strings libres.
+- **Familia de packer/protector** = señal de firma o estructura (nombre de sección, magic, regla estructural) **más** una señal independiente. Una sola señal ⇒ `Confidence::Low`.
+- La entropía sola nunca nombra una familia: es `EntropyProfile`, no `Packer`.
+- Entropía uniforme y alta en todo el archivo ⇒ compatible con empaquetado/cifrado. Picos localizados ⇒ recursos o blobs. No se tratan igual.
+- Sin tabla de secciones, RWX y entry fuera de secciones son anomalías propias, no prueba de packer.
+- Dato parcial no genera hallazgo: sin imports solicitados no se evalúa "imports mutilados".
+- IOCs de red solo desde strings imprimibles de baja entropía y validadas.
+- Caso de referencia (perfil UPX): ELF PIE sin tabla de secciones, string `UPX!` y entropía uniforme > 7.9. Debe dar `Packer(Upx)` con confianza alta y evidencia de las tres fuentes. Se prueba con un fixture sintético, no con el binario real.
+
+## 9. YARA-x
+
+`yara-x` no está en `Cargo.toml`. Requiere aprobación explícita. Verificar nombre de crate, versión y features contra su documentación; no asumir de memoria. Sin features que traigan red ni código C.
+
+- `YaraJob` con el patrón de §6: generación, cancelación, `Progress`/`Finished`, `Drop` cancela.
+- Reglas locales en `rules/` (`packers`, `protectors`, `runtimes`, `anomalies`, `indicators`), embebidas con `include_str!` y compiladas una sola vez (`OnceLock`). Sin descargar ni cargar reglas externas en runtime. Error de compilación ⇒ warning tipado, nunca panic.
+- Límites: `max_scan_bytes`, `max_matches`, `max_strings_per_match`, timeout. Nunca escanear el archivo entero sin tope.
+- Si el scan no se puede cancelar a mitad, se chequea antes y después y el resultado se descarta por generación. No matar hilos. Documentar el riesgo.
+- Módulos YARA: solo los necesarios (`pe`/`elf`). Ninguno que haga I/O, red o dependa de librerías C.
+- Salida tipada y acotada (regla, namespace, tags, strings con offset y largo), mapeada a `Finding` con `Method::Yara`. Regla solo de strings sobre zona densa ⇒ confianza baja; subir severidad exige corroboración estructural.
+- Solo cadenas específicas y validadas; sin regex genéricas de C2. Cada regla lleva test positivo y negativo sobre fixtures sintéticos.
+
+## 10. Convenciones
+
+- Identificadores en inglés. Comentarios y textos de UI en español rioplatense (voseo).
+- Errores: `io::Result` para I/O; errores propios con `enum` o `String` mostrable. Sin `Box<dyn Error>` si el llamador distingue casos. `let _ =` solo si descartar es correcto (p. ej. `send` a un canal cerrado) y con comentario.
+- Sin `unwrap()`/`expect()` en producción (sí en tests).
+- Funciones chicas. Nombres que digan lo que hacen (`spawn`, no `new`, si lanza un hilo). Comentarios: el porqué.
+- Sin abstracciones prematuras (traits, capas, módulos "por si acaso").
+- Tipos de resultado: `#[derive(Debug, Clone, PartialEq)]`; `Eq` solo si no hay `f64`. `Default` si tiene sentido.
+- Los datos de dominio no llevan texto de UI: enums en `static_analysis`, español en `ui/`. Deuda conocida: `HeadersReport.format/architecture/kind` y `SectionInfo.kind` guardan texto. No copiar ese patrón.
+
+## 11. Comandos y tests
 
 ```bash
 cargo fmt --all
@@ -120,50 +151,59 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Ejecutar la app: `cargo run`.
+- `cargo run` ejecuta la app. El paquete es binario: no existe `cargo test --lib`.
+- No tocar `target/`. `Cargo.lock` se versiona.
+- Si no podés correr los comandos, decilo. No afirmes que compila ni que los tests pasan sin haberlos corrido.
+- No hacer commit ni push sin pedido explícito.
 
-Notas:
-- No editar nada dentro de `target/`.
-- `Cargo.lock` se versiona (es una aplicación).
-- Si no podés ejecutar los comandos, decilo explícitamente en vez de afirmar que compila o que los tests pasan.
+Tests:
 
-## 10. Tests
+- Vectores conocidos (p. ej. hashes de `"abc"`) y casos hostiles: vacío, truncado, offsets fuera de rango, secciones superpuestas.
+- Cada tope y cada flag de truncamiento, con entrada sintética hostil y topes chicos (p. ej. 2000 `PT_LOAD`, 5000 `DT_NEEDED`).
+- Cada caso `Unknown` / `Absent` / `Present`, incluido un ELF con el símbolo solo en los dinámicos.
+- Jobs: generación obsoleta, cancelación, drenado con backlog (> 200 eventos).
+- Builders sintéticos de ELF/PE/COFF dentro de los tests. Sin binarios reales.
+- Temporales en `std::env::temp_dir()` con el PID en el nombre, siempre limpiados. `#[cfg(unix)]` / `#[cfg(windows)]` para lo específico de plataforma.
+- Hallazgos y YARA: fixture positivo y negativo por clasificador o regla, más anti-falsos-positivos (entropía sola, string sola, alcance parcial).
 
-- Cada módulo de `static_analysis` lleva tests unitarios con **vectores conocidos** (por ejemplo, los hashes de `"abc"`) y casos hostiles: archivo vacío, truncado, cabecera con offsets fuera de rango, secciones superpuestas.
-- Los tests de `app.rs` cubren transiciones de estado sin abrir la GUI (ver los existentes: resultado viejo ignorado, edición cancela el trabajo, validación de ruta).
-- Los archivos temporales usan `std::env::temp_dir()` con el PID en el nombre y se limpian siempre.
-- Tests específicos de plataforma con `#[cfg(unix)]` / `#[cfg(windows)]`.
-- Se prueban bytes construidos a mano o generados en el test; **no se commitean binarios reales**.
-
-## 11. Estado y hoja de ruta
+## 12. Estado y hoja de ruta
 
 Hecho:
-- Ventana eframe, selección de archivo, edición manual de la ruta.
-- Validación de la ruta antes de analizar.
-- Hashes SHA-256 / SHA-1 / MD5 en un hilo aparte, con estado tipado y descarte de resultados obsoletos.
+- Pipeline asíncrono con generación: hashes (SHA-256/SHA-1/MD5), cabeceras ELF/PE, strings y entropía, con topes, cancelación y drenado acotado.
+- UI de panel + pestañas: Resumen (hashes y consultas externas), Cabeceras (con protecciones), Strings (filtro cacheado), Entropía (gráfico y tabla), barra de estado.
+- Topes y flags de truncamiento en cabeceras; stack canary `Unknown` con alcance parcial.
 
-Pendiente, en este orden aproximado:
-1. Commit de todo el árbol (`Cargo.toml`, `Cargo.lock`, `src/`), README y CI (`fmt`, `clippy`, `test`).
-2. `StaticReport` acumulativo (un `Option` por módulo) en lugar de un único resultado.
-3. `file_info`, `headers`, `entropy`, `strings` conectados a la UI con una pestaña por módulo.
-4. Exportar el informe a JSON.
-5. Detección de hallazgos (secciones con entropía alta, imports sospechosos).
-6. Diseño del aislamiento y recién después, `dynamic_analysis`.
+Pendiente, en orden:
+1. CI (`fmt`, `clippy`, `test`) y README.
+2. Deuda de discrepancias conocidas: ver los comentarios `DISCREPANCIA` y `NO VERIFICADO` del código (`rg "DISCREPANCIA|NO VERIFICADO" src`).
+3. Hallazgos, clasificador estructural y su UI (§8).
+4. YARA-x (§9), con aprobación.
+5. Exportar el informe a JSON (aprobar `serde`).
+6. Diseño del aislamiento y, recién después, `dynamic_analysis`.
 
-## 12. Qué hacer y qué no
+## 13. Hacer / No hacer
 
 **Hacer**
-- Leer el código existente antes de proponer cambios y respetar sus patrones.
-- Mantener `static_analysis` independiente de la UI.
+- Leer el código antes de editar y respetar sus patrones.
+- Un tema por cambio, chico y revisable.
 - Tratar toda entrada como hostil.
-- Avisar si algo del pedido choca con las reglas de seguridad de la sección 2.
-- Decir con claridad qué verificaste y qué no.
+- Decir qué verificaste y qué no.
 
 **No hacer**
-- Ejecutar, cargar o abrir la muestra como programa.
-- Agregar dependencias, módulos o `unsafe` sin avisar.
-- Meter lógica de análisis en `ui/` o dibujo en `static_analysis/`.
+- Ejecutar o abrir la muestra como programa.
+- Agregar dependencias, módulos o `unsafe` sin aprobación.
+- Poner análisis en `ui/` o dibujo en `static_analysis/`.
 - Bloquear el hilo de la UI.
 - Usar `unwrap()` sobre datos del archivo ni indexar con offsets sin validar.
-- Declarar `dynamic_analysis` en el build o inventar su arquitectura sin pedido explícito.
+- Declarar `dynamic_analysis` ni inventar su arquitectura.
+- Reportar ausencia con alcance parcial.
+- Nombrar una familia de packer con una sola señal.
 - Tocar `target/` ni commitear muestras.
+
+## 14. Invariantes
+
+- Los contratos (qué representa cada tipo, qué se cumple siempre, qué exige, asegura, puede y no puede hacer cada función) viven en comentarios `///` sobre cada tipo y función. Leerlos antes de modificar y conservarlos.
+- Si el pedido obliga a romper uno, parar y preguntar.
+- Tipo, enum o función pública nueva o tocada con reglas propias: documentar su contrato en `///`, en palabras y sin símbolos lógicos, y cubrirlo con un test que intente violarlo.
+- Si el código y su comentario discrepan, avisar; no corregir en silencio.
+- Deuda conocida: comentarios `DISCREPANCIA` y `NO VERIFICADO` en el código (`rg "DISCREPANCIA|NO VERIFICADO" src`).

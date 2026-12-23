@@ -2,6 +2,12 @@ use crate::app::AnalysisState;
 use crate::static_analysis::StaticReport;
 use eframe::egui::{self, Align, Layout};
 
+/// - Requiere: `busy` debe reflejar si hay algún job pendiente (hoy lo pasa `WatchbinGui` desde `is_busy`).
+/// - Asegura: muestra el error si lo hay; si no y `busy`, muestra “Analizando...”; si no, “Calculando hashes...” durante `Hashing` y “Listo” en el resto. Además muestra el tamaño y el SHA-256 truncado.
+/// - Modifica: nada.
+/// - Puede pasar: que un estado `HashesReady` se muestre como “Analizando...” mientras otros jobs corren, que es lo deseado.
+/// - No puede pasar: panic; mostrar “Listo” con jobs pendientes si `busy` es correcto.
+/// - Invariante: no aplica.
 pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, busy: bool) {
     ui.horizontal(|ui| {
         if let AnalysisState::Error(message) = state {

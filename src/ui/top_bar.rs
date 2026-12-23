@@ -1,6 +1,12 @@
 use crate::app::WatchbinApp;
 use eframe::egui::{self, Align, Layout};
 
+/// - Requiere: nada.
+/// - Asegura: dibuja el título, el campo de ruta y los botones. “Examinar” abre el diálogo del sistema y llama a `select_file`. “Analizar” está deshabilitado si `app.is_busy()` y llama a `analyze`. Cada cambio del texto llama a `set_path_text`.
+/// - Modifica: `WatchbinApp` por acciones del usuario.
+/// - Puede pasar: que el diálogo se cancele; que analizar sin ruta produzca un error.
+/// - No puede pasar: analizar mientras hay jobs activos desde el botón; leer la muestra.
+/// - Invariante: no aplica.
 pub fn show(ui: &mut egui::Ui, app: &mut WatchbinApp) {
     ui.heading("Watchbin");
     ui.add_space(4.0);

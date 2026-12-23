@@ -15,6 +15,13 @@ pub const BASE_WIDTH: f32 = 900.0;
 pub const BASE_HEIGHT: f32 = 560.0;
 
 /// Estado propio de la interfaz gráfica, desacoplado de `app.rs`.
+///
+/// Qué representa: el estado visual de la aplicación, separado del análisis.
+///
+/// Invariante de representación:
+/// 1. `active_tab` es una pestaña habilitada; el selector nunca produce `Dynamic`.
+/// 2. `strings_filter_cache` es consistente con el último reporte dibujado.
+/// 3. `headers_request` es `None` salvo el frame en que se pidió una tabla, y se consume después de dibujar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiState {
     pub active_tab: Tab,
@@ -27,7 +34,15 @@ pub struct UiState {
     pub strings_filter_cache: StringsFilterCache,
 }
 
+// DISCREPANCIA: src/ui/mod.rs, StringsFilterCache, y src/ui/tabs/strings.rs, filtered_indices. La clave de la caché usa largo y estadísticas del reporte, no su generación. AGENTS.md, sección 7, dice explícitamente que la clave del reporte es la generación, no el largo. Hoy funciona porque la pestaña limpia la caché cuando el reporte pasa por None, pero la identidad del reporte no está en la clave.
 /// Caché del filtro de la pestaña Strings.
+///
+/// Qué representa: los índices filtrados de la pestaña Strings y la clave con la que se calcularon.
+///
+/// Invariante de representación:
+/// 1. Si `valid` es verdadero, cada índice apunta a una posición existente del reporte con el que se calculó.
+/// 2. `query`, `min_len`, `findings_len`, `total_found` y `bytes_scanned` son la clave usada.
+/// 3. La clave no incluye la identidad ni la generación del reporte: se apoya en que la pestaña limpia la caché cuando el reporte pasa a `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StringsFilterCache {
     valid: bool,
@@ -53,6 +68,10 @@ impl Default for UiState {
 }
 
 /// Raíz de la GUI: separa el estado de negocio (`WatchbinApp`) del estado visual (`UiState`).
+///
+/// Qué representa: la raíz de la GUI, dueña de `WatchbinApp` y `UiState`.
+///
+/// Invariante de representación: el estado de negocio y el visual están separados; la GUI solo los conecta.
 #[derive(Default)]
 pub struct WatchbinGui {
     app: WatchbinApp,
@@ -60,6 +79,12 @@ pub struct WatchbinGui {
 }
 
 impl eframe::App for WatchbinGui {
+    /// - Requiere: ejecutarse en el hilo de UI.
+    /// - Asegura: avanza `poll`, pide repintado inmediato si hubo backlog o diferido a 100 ms si hay trabajo pendiente; dibuja barra superior, estado y pestañas; aplica el pedido de cabeceras después de dibujar.
+    /// - Modifica: `WatchbinApp` a través de sus métodos y `UiState`.
+    /// - Puede pasar: que un pedido de cabeceras se aplique un frame después de hacer clic.
+    /// - No puede pasar: bloquearse con I/O de la muestra; abrir archivos desde la UI.
+    /// - Invariante: lo conserva.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.app.poll() {
             if self.app.needs_immediate_repaint() {

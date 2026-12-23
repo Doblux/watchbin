@@ -1,6 +1,13 @@
 use crate::static_analysis::FileHashes;
 
 /// Enlace externo de consulta por hash hacia una plataforma de análisis/amenazas.
+///
+/// Qué representa: un enlace de consulta externa armado a partir de un hash.
+///
+/// Invariante de representación:
+/// 1. `url` contiene únicamente el prefijo fijo de la plataforma, un hash hexadecimal validado y el sufijo fijo.
+/// 2. Nunca contiene la muestra, su contenido ni rutas.
+/// 3. Los textos de plataforma y descripción son estáticos.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookupLink {
     pub platform: &'static str,
@@ -9,6 +16,9 @@ pub struct LookupLink {
     pub url: String,
 }
 
+/// Qué representa: el orden de preferencia de hashes de una plataforma.
+///
+/// Variantes: `Sha256Only`, `Sha256ThenSha1ThenMd5`, `Md5ThenSha256ThenSha1`.
 #[derive(Clone, Copy)]
 enum HashPreference {
     Sha256Only,
@@ -16,6 +26,9 @@ enum HashPreference {
     Md5ThenSha256ThenSha1,
 }
 
+/// Qué representa: la especificación estática de una plataforma de consulta.
+///
+/// Invariante de representación: el prefijo y el sufijo juntos forman una URL válida cuando se intercala un hash hexadecimal. La tabla `PLATFORMS` es una constante fija de cinco elementos en orden estable.
 struct PlatformSpec {
     platform: &'static str,
     description: &'static str,
@@ -63,6 +76,12 @@ const PLATFORMS: &[PlatformSpec] = &[
 ];
 
 /// Genera enlaces validados hacia plataformas externas a partir de `FileHashes` (sin red).
+/// - Requiere: nada.
+/// - Asegura: normaliza cada hash (recorta, exige longitud exacta y solo hexadecimal, pasa a minúsculas), elige el primero disponible según la preferencia de cada plataforma y genera como máximo un enlace por plataforma.
+/// - Modifica: nada.
+/// - Puede pasar: devolver menos de cinco enlaces si faltan hashes válidos; devolver un vector vacío si ninguno es válido.
+/// - No puede pasar: incluir un hash no hexadecimal o de longitud incorrecta; panic; hacer red.
+/// - Invariante: lo establece en el resultado.
 pub fn build_lookup_links(hashes: &FileHashes) -> Vec<LookupLink> {
     let sha256 = normalize_hex(&hashes.sha256, 64);
     let sha1 = normalize_hex(&hashes.sha1, 40);
@@ -88,6 +107,7 @@ pub fn build_lookup_links(hashes: &FileHashes) -> Vec<LookupLink> {
         .collect()
 }
 
+/// Consulta sin efecto: devuelve el primer par de tipo y valor disponible según la preferencia, o `None`.
 fn select_hash<'a>(
     preference: HashPreference,
     sha256: Option<&'a str>,
@@ -109,6 +129,7 @@ fn select_hash<'a>(
         .find_map(|(kind, value)| value.map(|v| (kind, v)))
 }
 
+/// Consulta sin efecto: devuelve el hash en minúsculas solo si, tras recortar, tiene la longitud exacta y todos sus bytes son hexadecimales; si no, `None`.
 fn normalize_hex(raw: &str, expected_len: usize) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.len() != expected_len || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {

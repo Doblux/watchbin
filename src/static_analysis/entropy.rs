@@ -23,6 +23,12 @@ const DEFAULT_HIGH_ENTROPY_THRESHOLD: f64 = 7.2;
 const PROGRESS_INTERVAL_BYTES: u64 = 1024 * 1024;
 
 /// Límites explícitos del análisis de entropía.
+///
+/// Qué representa: límites del cálculo de entropía.
+///
+/// Invariante de representación:
+/// 1. Valores por defecto: ventana 4096, máximo 256 MiB escaneados, 65536 ventanas, umbral 7.2.
+/// 2. `validate` exige ventana entre 16 bytes y 1 MiB, máximo de bytes mayor que cero, máximo de ventanas mayor que cero y umbral finito entre 0 y 8.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntropyConfig {
     /// Tamaño de ventana en bytes; también es el bloque de lectura.
@@ -47,6 +53,12 @@ impl Default for EntropyConfig {
 }
 
 impl EntropyConfig {
+    /// - Requiere: nada.
+    /// - Asegura: devuelve `InvalidConfig` con detalle si alguna relación falla.
+    /// - Modifica: nada.
+    /// - Puede pasar: error `InvalidConfig`.
+    /// - No puede pasar: panic.
+    /// - Invariante: no aplica.
     fn validate(&self) -> Result<(), EntropyError> {
         if !(MIN_WINDOW_SIZE..=MAX_WINDOW_SIZE).contains(&self.window_size) {
             return Err(EntropyError::InvalidConfig(format!(
@@ -75,6 +87,14 @@ impl EntropyConfig {
 }
 
 /// Entropía calculada para una ventana del archivo.
+///
+/// Qué representa: la entropía de un bloque del archivo.
+///
+/// Invariante de representación:
+/// 1. `entropy` está entre 0 y 8.
+/// 2. `length` es mayor que cero y nunca supera el tamaño de ventana.
+/// 3. Salvo la última, cada ventana tiene exactamente el tamaño configurado.
+/// 4. `offset` es la suma de los largos anteriores.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntropyWindow {
     pub offset: u64,
@@ -84,6 +104,10 @@ pub struct EntropyWindow {
 
 /// Entropía de un rango ya delimitado por otro módulo (por ejemplo, una sección).
 /// No conoce ningún parser: recibe nombre, offset y bytes.
+///
+/// Qué representa: la entropía de un rango ya delimitado por otro módulo.
+///
+/// Invariante de representación: `length` es la cantidad de bytes recibidos; `entropy` está entre 0 y 8; `offset` lo decide el llamador.
 // shortcut: helper sin consumidor todavía; usar cuando la pestaña analice secciones.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +119,12 @@ pub struct SectionEntropy {
 }
 
 /// Interpretación heurística del perfil de entropía.
+///
+/// Qué representa: la interpretación heurística del perfil.
+///
+/// Transiciones permitidas: no es estado mutable; se calcula por reporte.
+///
+/// Transiciones prohibidas: ninguna, porque cada reporte tiene exactamente una y no cambia.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntropyAssessment {
     /// Sin datos analizables.
@@ -108,6 +138,15 @@ pub enum EntropyAssessment {
 }
 
 /// Resumen explicable del perfil observado; nunca un veredicto.
+///
+/// Qué representa: el resumen explicable de un reporte.
+///
+/// Invariante de representación:
+/// 1. `max_window_entropy` es el máximo de las ventanas conservadas, o cero si no hay.
+/// 2. `mean_window_entropy` es el promedio de las ventanas conservadas, o cero si no hay.
+/// 3. `high_entropy_ratio` es la proporción de ventanas sobre el umbral, entre 0 y 1, o cero si no hay ventanas.
+/// 4. `assessment` se determina con las reglas de `summarize`.
+/// 5. `notes` contiene textos explicativos, nunca un veredicto.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntropySummary {
     pub max_window_entropy: f64,
@@ -118,6 +157,18 @@ pub struct EntropySummary {
 }
 
 /// Resultado completo de una pasada de entropía.
+///
+/// Qué representa: el resultado completo del cálculo.
+///
+/// Invariante de representación:
+/// 1. `windows.len()` nunca supera `max_windows`.
+/// 2. `bytes_scanned` es la suma de los largos de las ventanas y nunca supera `max_bytes_scanned`.
+/// 3. `high_entropy_windows` es la cantidad de ventanas conservadas con entropía mayor o igual al umbral.
+/// 4. `high_entropy_threshold` es copia de la configuración usada.
+/// 5. `truncated` es verdadero si se cortó por bytes o ventanas.
+/// 6. `warnings` tiene un mensaje fijo cuando hay truncamiento.
+/// 7. `summary` se calcula sobre las ventanas conservadas, no sobre todo el archivo.
+/// 8. `overall_entropy` se calcula sobre todos los bytes escaneados y puede diferir del promedio por ventana.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntropyReport {
     pub overall_entropy: f64,
@@ -131,6 +182,10 @@ pub struct EntropyReport {
 }
 
 /// Progreso acotado emitido durante el escaneo.
+///
+/// Qué representa: un avance acotado del job.
+///
+/// Invariante de representación: `bytes_scanned` no decrece y no supera el máximo; `windows_processed` es la cantidad de ventanas conservadas hasta el momento; `total_bytes` es el tamaño conocido, si existe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntropyProgress {
     pub bytes_scanned: u64,
@@ -139,6 +194,12 @@ pub struct EntropyProgress {
 }
 
 /// Eventos que el hilo de entropía envía a la UI.
+///
+/// Qué representa: lo que envía el job.
+///
+/// Transiciones permitidas: varios `Progress` y luego un `Finished`.
+///
+/// Transiciones prohibidas: `Progress` después de `Finished`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntropyEvent {
     Progress(EntropyProgress),
@@ -146,6 +207,10 @@ pub enum EntropyEvent {
 }
 
 /// Error tipado del cálculo de entropía.
+///
+/// Qué representa: error tipado del cálculo.
+///
+/// Variantes: `Io` (clase y mensaje), `InvalidConfig` (detalle), `InvalidInput` (detalle), `WorkerStopped`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntropyError {
     Io {
@@ -158,6 +223,7 @@ pub enum EntropyError {
 }
 
 impl EntropyError {
+    /// Consulta sin efecto sobre el error: construye o describe la variante. No falla.
     fn io(error: io::Error) -> Self {
         Self::Io {
             kind: error.kind(),
@@ -167,6 +233,7 @@ impl EntropyError {
 }
 
 impl fmt::Display for EntropyError {
+    /// Consulta sin efecto sobre el error: construye o describe la variante. No falla.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EntropyError::Io { kind, message } => {
@@ -184,6 +251,10 @@ impl fmt::Display for EntropyError {
 impl std::error::Error for EntropyError {}
 
 /// Trabajo de cálculo de entropía en un hilo aparte.
+///
+/// Qué representa: el cálculo en background y su canal.
+///
+/// Invariante de representación: las mismas cuatro que `HeadersJob` y `StringsJob`: receptor en el job, emisor en el worker, generación fija, bandera compartida y bandera `finished`.
 pub struct EntropyJob {
     cancelled: Arc<AtomicBool>,
     generation: u64,
@@ -193,6 +264,12 @@ pub struct EntropyJob {
 
 impl EntropyJob {
     /// Valida el archivo y lanza el cálculo en un hilo aparte.
+    /// - Requiere: ruta existente, regular y legible; configuración válida.
+    /// - Asegura: valida, abre en solo lectura y lanza el hilo.
+    /// - Modifica: crea hilo y canal.
+    /// - Puede pasar: error de configuración, I/O o entrada.
+    /// - No puede pasar: panic; escribir en la muestra.
+    /// - Invariante: lo establece.
     pub fn spawn(
         path: &Path,
         config: EntropyConfig,
@@ -238,16 +315,19 @@ impl EntropyJob {
     }
 
     /// Generación con la que se lanzó el trabajo; permite descartar resultados viejos.
+    /// Mismo contrato que en HeadersJob. `poll` no bloquea, devuelve `None` tras `Finished`, y `Drop` cancela sin esperar.
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Señala al hilo de cálculo que se detenga cooperativamente.
+    /// Mismo contrato que en HeadersJob. `poll` no bloquea, devuelve `None` tras `Finished`, y `Drop` cancela sin esperar.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
     /// Consulta el próximo evento sin bloquear.
+    /// Mismo contrato que en HeadersJob. `poll` no bloquea, devuelve `None` tras `Finished`, y `Drop` cancela sin esperar.
     pub fn poll(&mut self) -> Option<EntropyEvent> {
         if self.finished {
             return None;
@@ -273,12 +353,19 @@ impl EntropyJob {
 }
 
 impl Drop for EntropyJob {
+    /// Mismo contrato que en HeadersJob. `poll` no bloquea, devuelve `None` tras `Finished`, y `Drop` cancela sin esperar.
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
 /// Entropía de Shannon en bits por byte, en el rango `0.0..=8.0`.
+/// - Requiere: `total` es la suma de los contadores del histograma.
+/// - Asegura: devuelve la entropía de Shannon en bits por byte, entre 0 y 8; devuelve cero si el total es cero.
+/// - Modifica: nada.
+/// - Puede pasar: que un histograma incoherente con `total` dé un valor fuera de rango; el resultado se recorta.
+/// - No puede pasar: panic; devolver un valor fuera de 0 a 8.
+/// - Invariante: no aplica.
 fn shannon_entropy(histogram: &[u64; 256], total: u64) -> f64 {
     if total == 0 {
         return 0.0;
@@ -295,6 +382,12 @@ fn shannon_entropy(histogram: &[u64; 256], total: u64) -> f64 {
     entropy.clamp(0.0, 8.0)
 }
 
+/// - Requiere: nada.
+/// - Asegura: suma uno al contador del byte con saturación.
+/// - Modifica: el histograma.
+/// - Puede pasar: saturarse con cantidades enormes.
+/// - No puede pasar: panic; el índice siempre existe.
+/// - Invariante: no aplica.
 fn add_to_histogram(histogram: &mut [u64; 256], byte: u8) {
     if let Some(count) = histogram.get_mut(usize::from(byte)) {
         *count = count.saturating_add(1);
@@ -303,6 +396,12 @@ fn add_to_histogram(histogram: &mut [u64; 256], byte: u8) {
 
 /// Calcula la entropía de un rango de sección ya leído.
 /// El llamador decide de dónde salen los bytes; este módulo no parsea formatos.
+/// - Requiere: nada.
+/// - Asegura: devuelve nombre, offset, largo y entropía del rango recibido.
+/// - Modifica: nada.
+/// - Puede pasar: entropía cero para un rango vacío.
+/// - No puede pasar: panic; leer el archivo por su cuenta.
+/// - Invariante: lo establece en el retorno.
 #[allow(dead_code)]
 pub fn entropy_for_section(name: &str, offset: u64, data: &[u8]) -> SectionEntropy {
     let mut histogram = [0u64; 256];
@@ -317,6 +416,12 @@ pub fn entropy_for_section(name: &str, offset: u64, data: &[u8]) -> SectionEntro
     }
 }
 
+/// - Requiere: configuración válida; `expected_len` es el tamaño si se conoce.
+/// - Asegura: lee ventanas completas salvo la última, respeta ambos topes, emite progreso cada 1 MiB aproximadamente y arma el reporte con global, ventanas, umbral, flags y resumen.
+/// - Modifica: consume el lector y llama al callback.
+/// - Puede pasar: devolver `Ok(None)` si se cancela; error de I/O del lector; truncamiento por límites.
+/// - No puede pasar: panic; cargar el archivo entero; superar los topes de ventanas.
+/// - Invariante: lo establece en el reporte.
 fn scan_reader<R: Read>(
     mut reader: R,
     config: &EntropyConfig,
@@ -444,6 +549,12 @@ fn scan_reader<R: Read>(
     }))
 }
 
+/// - Requiere: nada.
+/// - Asegura: calcula máximo, promedio y proporción; asigna evaluación con estas reglas: sin ventanas `Empty`; si la proporción alta es al menos la mitad, o el máximo es al menos 7.5 y la proporción al menos 0.2, `Dense`; si el promedio es menor que 4, `Low`; si no, `Mixed`. Arma notas explicativas y agrega una si hay truncamiento.
+/// - Modifica: nada.
+/// - Puede pasar: clasificar como `Dense` un archivo pequeño con una sola ventana densa.
+/// - No puede pasar: panic; dividir por cero.
+/// - Invariante: no aplica.
 fn summarize(
     windows: &[EntropyWindow],
     overall_entropy: f64,

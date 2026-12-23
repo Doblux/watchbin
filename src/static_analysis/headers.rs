@@ -16,6 +16,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 /// Orden de bytes del binario.
+///
+/// Qué representa: el orden de bytes del binario analizado.
+///
+/// Variantes: `Little` (por defecto) y `Big`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Endianness {
     #[default]
@@ -23,7 +27,23 @@ pub enum Endianness {
     Big,
 }
 
+// DISCREPANCIA: src/static_analysis/headers.rs, HeadersReport y SectionInfo. Campos como `format`, `architecture`, `kind` y `SectionInfo.kind` guardan texto de UI en el dominio. AGENTS.md, sección 10, lo registra como deuda conocida y pide no copiar el patrón.
 /// Información de cabeceras y estructura extraída de un binario.
+///
+/// Qué representa: todo lo extraído de las cabeceras de un binario, con sus tablas acotadas y sus metadatos.
+///
+/// Invariante de representación:
+/// 1. `total_sections` es mayor o igual que `sections.len()`.
+/// 2. `sections.len()` nunca supera `HeadersConfig.max_sections`.
+/// 3. `total_imports` es `Some` solo si los imports fueron solicitados y su iterador terminó bien; si no, es `None`.
+/// 4. `total_exports` es `Some` solo si los exports fueron solicitados y su iterador terminó bien; si no, es `None`.
+/// 5. `imports.len()` nunca supera `max_imports` y `exports.len()` nunca supera `max_exports`.
+/// 6. `sections_truncated` es verdadero si y solo si `total_sections` es mayor que `sections.len()`.
+/// 7. `imports_truncated` es verdadero si se alcanzó `max_imports` o si la lectura de imports falló; no distingue ambos casos.
+/// 8. `exports_truncated` es verdadero si se alcanzó `max_exports` o si la lectura de exports falló.
+/// 9. `truncated` es verdadero si alguna de las flags anteriores es verdadera o si se truncaron segmentos o bibliotecas requeridas.
+/// 10. `warnings` tiene como máximo `max_warnings` mensajes provenientes de `push_warning`, más un resumen de omisión; las advertencias de truncamiento agregadas directamente son una por categoría.
+/// 11. Las colecciones internas de `protections` y `elf` respetan sus propios topes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HeadersReport {
     pub format: String,
@@ -55,6 +75,13 @@ pub struct HeadersReport {
 }
 
 /// Topes y alcance de un análisis de cabeceras.
+///
+/// Qué representa: topes y alcance de una pasada de cabeceras.
+///
+/// Invariante de representación:
+/// 1. Los topes son enteros sin signo; cero es aceptado y significa “no conservar entradas” para esa tabla.
+/// 2. `max_warnings` en cero deja un único resumen de advertencias omitidas.
+/// 3. No hay validación que relacione los topes entre sí; cualquier combinación es aceptada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadersConfig {
     pub max_sections: usize,
@@ -87,6 +114,10 @@ impl Default for HeadersConfig {
 }
 
 /// Tabla pesada que puede cargarse o ampliarse bajo demanda.
+///
+/// Qué representa: la tabla pesada que el usuario puede pedir o ampliar.
+///
+/// Variantes: `Sections`, `Imports`, `Exports`. No llevan datos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadersTable {
     Sections,
@@ -94,6 +125,12 @@ pub enum HeadersTable {
     Exports,
 }
 
+/// Qué representa: una sección del binario para mostrar.
+///
+/// Invariante de representación:
+/// 1. `file_offset` es `None` cuando la sección no tiene rango en disco.
+/// 2. `align` es el valor declarado por el formato; puede ser cero o no ser potencia de dos si el archivo es hostil.
+/// 3. `kind` es una etiqueta de texto en español; no es un enum de dominio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionInfo {
     pub name: String,
@@ -106,6 +143,9 @@ pub struct SectionInfo {
     pub permissions: Option<SectionPermissions>,
 }
 
+/// Qué representa: permisos de lectura, escritura y ejecución de una sección.
+///
+/// Invariante de representación: los tres campos son independientes; cualquier combinación es representable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SectionPermissions {
     pub read: bool,
@@ -114,11 +154,18 @@ pub struct SectionPermissions {
 }
 
 impl SectionPermissions {
+    /// Consulta sin efecto: devuelve verdadero si y solo si `write` y `execute` son verdaderos.
     pub fn is_wx(self) -> bool {
         self.write && self.execute
     }
 }
 
+/// Qué representa: un import con su biblioteca, nombre, versión y debilidad.
+///
+/// Invariante de representación:
+/// 1. `library` puede ser vacío en formatos que no lo informan (ELF).
+/// 2. `version` es `None` si el formato no la expone.
+/// 3. El orden derivado (`Ord`) es por campos en orden de declaración; se usa para ordenar y deduplicar.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ImportInfo {
     pub library: String,
@@ -127,6 +174,9 @@ pub struct ImportInfo {
     pub weak: bool,
 }
 
+/// Qué representa: un export con nombre, destino y debilidad.
+///
+/// Invariante de representación: el orden derivado se usa para ordenar y deduplicar.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExportInfo {
     pub name: String,
@@ -134,6 +184,9 @@ pub struct ExportInfo {
     pub weak: bool,
 }
 
+/// Qué representa: el destino de un export según el formato.
+///
+/// Variantes: `Address`, `Absolute`, `Tls`, `TlvDescriptor`, `Resolver`, `Reexport`, `Unknown` (por defecto). Cargan uno o dos enteros, o biblioteca y nombre en `Reexport`. `Unknown` es válido cuando el formato no expone el destino.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum ExportTargetInfo {
     Address(u64),
@@ -152,7 +205,17 @@ pub enum ExportTargetInfo {
     Unknown,
 }
 
+// DISCREPANCIA: src/static_analysis/headers.rs, HeadersReport.total_imports y total_exports, y ElfMetadata.total_needed_libraries. Los totales cuentan entradas crudas del iterador, mientras los vectores se deduplican. La UI puede mostrar “X de Y” como si faltaran elementos cuando en realidad son repetidos.
 /// Metadatos ELF que el parser genérico no expone en las cabeceras comunes.
+///
+/// Qué representa: metadatos ELF que el parser genérico no expone.
+///
+/// Invariante de representación:
+/// 1. `needed_libraries` está ordenado y sin duplicados.
+/// 2. `total_needed_libraries` cuenta todas las entradas `DT_NEEDED` vistas, incluidas repetidas.
+/// 3. `needed_libraries.len()` nunca supera `max_needed_libraries`.
+/// 4. `needed_libraries_truncated` es verdadero solo si se alcanzó el tope; puede haber más entradas totales que guardadas aun sin la flag por deduplicación.
+/// 5. `soname` conserva el último valor leído.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ElfMetadata {
     pub interpreter: Option<String>,
@@ -164,6 +227,16 @@ pub struct ElfMetadata {
 }
 
 /// Protecciones del binario deducidas de sus cabeceras y símbolos.
+///
+/// Qué representa: las protecciones detectadas y las regiones ejecutables o WX encontradas.
+///
+/// Invariante de representación:
+/// 1. Las cuatro colecciones de secciones y segmentos están ordenadas y sin duplicados.
+/// 2. `total_executable_segments` es mayor o igual que `executable_segments.len()`.
+/// 3. `total_wx_segments` es mayor o igual que `wx_segments.len()`.
+/// 4. `executable_segments_truncated` verdadero implica que el total es mayor que lo guardado; el recíproco no está garantizado porque se deduplica.
+/// 5. `wx_segments_truncated` tiene la misma relación.
+/// 6. Las secciones ejecutables provienen solo de las secciones conservadas, que ya están acotadas.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Protections {
     pub pie: PieStatus,
@@ -186,6 +259,9 @@ pub struct Protections {
     pub wx_segments_truncated: bool,
 }
 
+/// Qué representa: el resultado sobre PIE o ASLR del binario.
+///
+/// Variantes: `Enabled`, `Disabled`, `SharedLibrary`, `NotApplicable`, `Unknown` (por defecto). `Unknown` es válido cuando el formato o tipo no permite decidir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PieStatus {
     /// Ejecutable independiente de posición.
@@ -200,6 +276,9 @@ pub enum PieStatus {
     Unknown,
 }
 
+/// Qué representa: si el binario indica pila o datos no ejecutables.
+///
+/// Variantes: `Enabled`, `Disabled` (pila ejecutable), `NotIndicated` (el formato no lo declara), `NotApplicable`, `Unknown` (por defecto).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NxStatus {
     /// El formato indica datos o pila no ejecutables.
@@ -214,16 +293,25 @@ pub enum NxStatus {
     Unknown,
 }
 
+/// Qué representa: si se detectaron indicios de stack canary.
+///
+/// Transiciones permitidas: de `Unknown` a `Present` o `Absent` cuando se carga imports, exports o una tabla de símbolos.
+///
+/// Transiciones prohibidas: de `Absent` a `Unknown` sin un análisis nuevo; reportar `Absent` con imports o exports no solicitados.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanaryStatus {
     /// Se encontraron símbolos o imports de stack canary.
     Present,
     /// Se revisaron símbolos/imports y no se encontraron indicios.
     Absent,
+    /// no se encontró pero el alcance es parcial o no hay información.
     #[default]
     Unknown,
 }
 
+/// Qué representa: el nivel de RELRO de un ELF.
+///
+/// Variantes: `Full`, `Partial`, `None`, `NotApplicable`, `Unknown` (por defecto).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RelroStatus {
     Full,
@@ -235,6 +323,9 @@ pub enum RelroStatus {
     Unknown,
 }
 
+/// Qué representa: si el binario conserva símbolos.
+///
+/// Variantes: `Stripped`, `NotStripped`, `Unknown` (por defecto).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SymbolStatus {
     /// No se encontró tabla de símbolos.
@@ -245,12 +336,18 @@ pub enum SymbolStatus {
     Unknown,
 }
 
+/// Qué representa: un error tipado del análisis de cabeceras.
+///
+/// Invariante de representación: `kind` clasifica el error; `detail` es texto mostrable que puede estar vacío en los casos generados por el job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadersError {
     pub kind: HeadersErrorKind,
     pub detail: String,
 }
 
+/// Qué representa: la clase de un error de cabeceras.
+///
+/// Variantes: `Io`, `Format`, `Cancelled`, `WorkerStopped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadersErrorKind {
     Io,
@@ -260,6 +357,12 @@ pub enum HeadersErrorKind {
 }
 
 impl HeadersError {
+    /// - Requiere: nada.
+    /// - Asegura: construyen el error con la variante indicada y el detalle correspondiente.
+    /// - Modifica: nada.
+    /// - Puede pasar: que el detalle de un error de formato provenga del parser externo.
+    /// - No puede pasar: panic.
+    /// - Invariante: no aplica.
     fn io(error: io::Error) -> Self {
         Self {
             kind: HeadersErrorKind::Io,
@@ -267,6 +370,12 @@ impl HeadersError {
         }
     }
 
+    /// - Requiere: nada.
+    /// - Asegura: construyen el error con la variante indicada y el detalle correspondiente.
+    /// - Modifica: nada.
+    /// - Puede pasar: que el detalle de un error de formato provenga del parser externo.
+    /// - No puede pasar: panic.
+    /// - Invariante: no aplica.
     fn format(error: impl fmt::Display) -> Self {
         Self {
             kind: HeadersErrorKind::Format,
@@ -274,6 +383,12 @@ impl HeadersError {
         }
     }
 
+    /// - Requiere: nada.
+    /// - Asegura: construyen el error con la variante indicada y el detalle correspondiente.
+    /// - Modifica: nada.
+    /// - Puede pasar: que el detalle de un error de formato provenga del parser externo.
+    /// - No puede pasar: panic.
+    /// - Invariante: no aplica.
     fn cancelled() -> Self {
         Self {
             kind: HeadersErrorKind::Cancelled,
@@ -281,6 +396,12 @@ impl HeadersError {
         }
     }
 
+    /// - Requiere: nada.
+    /// - Asegura: construyen el error con la variante indicada y el detalle correspondiente.
+    /// - Modifica: nada.
+    /// - Puede pasar: que el detalle de un error de formato provenga del parser externo.
+    /// - No puede pasar: panic.
+    /// - Invariante: no aplica.
     fn worker_stopped() -> Self {
         Self {
             kind: HeadersErrorKind::WorkerStopped,
@@ -290,6 +411,7 @@ impl HeadersError {
 }
 
 impl fmt::Display for HeadersError {
+    /// Consulta sin efecto: describe la variante; para `Cancelled` y `WorkerStopped` usa un texto fijo.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
             HeadersErrorKind::Io => write!(f, "no se pudo leer el archivo: {}", self.detail),
@@ -311,6 +433,10 @@ impl fmt::Display for HeadersError {
 impl std::error::Error for HeadersError {}
 
 /// Etapa del análisis de cabeceras reportada como progreso.
+///
+/// Qué representa: la etapa alcanzada del análisis de cabeceras.
+///
+/// Variantes: `Opened`, `Sections`, `Imports`, `Exports`, `Metadata`. No llevan datos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadersStage {
     Opened,
@@ -321,6 +447,13 @@ pub enum HeadersStage {
 }
 
 /// Progreso acotado del análisis de cabeceras.
+///
+/// Qué representa: un avance acotado del job de cabeceras.
+///
+/// Invariante de representación:
+/// 1. Los contadores son los elementos conservados hasta el momento, no los totales del archivo.
+/// 2. Las etapas se emiten en orden creciente: primero `Opened`, después `Sections`, y `Imports`/`Exports` solo si fueron solicitadas, y al final `Metadata`.
+/// 3. `imports` y `exports` son cero mientras su tabla no se procesó.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadersProgress {
     pub stage: HeadersStage,
@@ -330,6 +463,12 @@ pub struct HeadersProgress {
 }
 
 /// Eventos que el hilo de cabeceras envía a la UI.
+///
+/// Qué representa: lo que el job de cabeceras envía por el canal.
+///
+/// Transiciones permitidas: varios `Progress` seguidos y, al final, exactamente un `Finished`.
+///
+/// Transiciones prohibidas: un `Progress` después de `Finished`; más de un `Finished` por job.
 // El evento se envía una vez por trabajo; boxear el reporte solo agregaría indirección.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +478,14 @@ pub enum HeadersEvent {
 }
 
 /// Trabajo de análisis de cabeceras en un hilo aparte.
+///
+/// Qué representa: la pasada de cabeceras en background y su canal de eventos.
+///
+/// Invariante de representación:
+/// 1. El receptor vive en el job; el emisor se mueve al worker.
+/// 2. `generation` es la generación de la app al lanzarlo y no cambia.
+/// 3. La bandera de cancelación se comparte con el worker.
+/// 4. `finished` se activa al consumir `Finished` o al detectar el canal desconectado.
 pub struct HeadersJob {
     cancelled: Arc<AtomicBool>,
     generation: u64,
@@ -348,6 +495,12 @@ pub struct HeadersJob {
 
 impl HeadersJob {
     /// Valida el archivo y lanza el análisis en un hilo aparte.
+    /// - Requiere: `path` existente, regular y legible.
+    /// - Asegura: abre el archivo en solo lectura, valida que sea regular, copia la configuración al worker y lanza el hilo.
+    /// - Modifica: crea el hilo y el canal.
+    /// - Puede pasar: devolver error de I/O si no existe, no es regular o no se puede abrir.
+    /// - No puede pasar: panic; escribir en la muestra.
+    /// - Invariante: lo establece.
     pub fn spawn(
         path: &Path,
         config: HeadersConfig,
@@ -388,16 +541,29 @@ impl HeadersJob {
     }
 
     /// Generación con la que se lanzó el trabajo; permite descartar resultados viejos.
+    /// Consulta sin efecto: devuelve la generación guardada.
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Señala al hilo de cabeceras que se detenga cooperativamente.
+    /// - Requiere: nada.
+    /// - Asegura: marca la bandera compartida.
+    /// - Modifica: la bandera atómica.
+    /// - Puede pasar: que el worker termine un bloque ya iniciado.
+    /// - No puede pasar: matar el hilo.
+    /// - Invariante: lo conserva.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
     /// Consulta el próximo evento sin bloquear.
+    /// - Requiere: nada.
+    /// - Asegura: devuelve como máximo un evento sin bloquear; después de `Finished` devuelve `None` para siempre.
+    /// - Modifica: consume un evento y puede activar `finished`.
+    /// - Puede pasar: devolver `Finished` con `WorkerStopped` si el canal se cerró sin resultado y no fue cancelado; devolver `None` mientras no haya eventos.
+    /// - No puede pasar: bloquear; devolver eventos después de `Finished`.
+    /// - Invariante: no aplica.
     pub fn poll(&mut self) -> Option<HeadersEvent> {
         if self.finished {
             return None;
@@ -423,14 +589,27 @@ impl HeadersJob {
 }
 
 impl Drop for HeadersJob {
+    /// - Requiere: nada.
+    /// - Asegura: cancela el job.
+    /// - Modifica: la bandera.
+    /// - Puede pasar: que el hilo siga hasta su próximo chequeo.
+    /// - No puede pasar: esperar al hilo.
+    /// - Invariante: lo conserva.
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
+// DISCREPANCIA: src/static_analysis/headers.rs, función analyze_opened. Se acumulan todos los segmentos Mach-O en macho_segments sin tope. AGENTS.md, sección 3, exige tope para todo lo que crece con el archivo. Debería acotarse y registrar truncamiento, aunque eso degrade la asignación de permisos de secciones más allá del tope.
 /// Lee formato, arquitectura, entrada, secciones, imports y exports.
 /// El parser accede a las estructuras bajo demanda mediante `ReadCache`,
 /// sin cargar el archivo completo en memoria.
+/// - Requiere: un archivo abierto y una configuración válida (cualquier combinación de topes es aceptada).
+/// - Asegura: parsea cabeceras con `ReadCache` sin cargar todo en memoria; respeta los topes de secciones, imports, exports, segmentos, bibliotecas y advertencias; completa totales y flags; consulta la cancelación entre etapas y por elemento; llama a `on_progress` por cada etapa.
+/// - Modifica: consume el archivo y llama al callback.
+/// - Puede pasar: devolver `Format` si el archivo no es un binario soportado o está truncado; devolver `Cancelled` si la bandera se activa o el callback devuelve falso; dejar advertencias por tablas ilegibles.
+/// - No puede pasar: panic por offsets del archivo; guardar más elementos que los topes; indexar con offsets sin validar.
+/// - Invariante: lo establece en el reporte que devuelve.
 fn analyze_opened(
     file: File,
     config: &HeadersConfig,
@@ -714,6 +893,12 @@ fn analyze_opened(
     Ok(report)
 }
 
+/// - Requiere: una bandera válida.
+/// - Asegura: devuelve `Cancelled` si está activa; si no, nada.
+/// - Modifica: nada.
+/// - Puede pasar: error `Cancelled`.
+/// - No puede pasar: panic.
+/// - Invariante: no aplica.
 fn ensure_not_cancelled(cancelled: &AtomicBool) -> Result<(), HeadersError> {
     if cancelled.load(Ordering::Acquire) {
         Err(HeadersError::cancelled())
@@ -722,6 +907,12 @@ fn ensure_not_cancelled(cancelled: &AtomicBool) -> Result<(), HeadersError> {
     }
 }
 
+/// - Requiere: un callback que devuelva falso para pedir cancelación.
+/// - Asegura: llama al callback una vez; si devuelve falso, produce `Cancelled`.
+/// - Modifica: lo que haga el callback.
+/// - Puede pasar: error `Cancelled`.
+/// - No puede pasar: panic propio.
+/// - Invariante: no aplica.
 fn emit_progress(
     on_progress: &mut impl FnMut(HeadersProgress) -> bool,
     progress: HeadersProgress,
@@ -733,6 +924,12 @@ fn emit_progress(
     }
 }
 
+/// - Requiere: nada.
+/// - Asegura: agrega el mensaje mientras haya lugar; al llegar justo al tope agrega un resumen de omisión; después no agrega más.
+/// - Modifica: el vector de advertencias.
+/// - Puede pasar: que con `max_warnings` cero quede solo el resumen.
+/// - No puede pasar: superar el tope más uno.
+/// - Invariante: no aplica.
 fn push_warning(warnings: &mut Vec<String>, config: &HeadersConfig, message: impl Into<String>) {
     if warnings.len() < config.max_warnings {
         warnings.push(message.into());
@@ -744,6 +941,13 @@ fn push_warning(warnings: &mut Vec<String>, config: &HeadersConfig, message: imp
     }
 }
 
+// NO VERIFICADO: la correctitud de los permisos Mach-O y XCOFF con binarios reales de esos formatos; solo hay lógica y tests sobre segmentos y flags.
+/// - Requiere: flags de sección del formato y, para Mach-O, los segmentos recolectados.
+/// - Asegura: ELF y COFF devuelven permisos derivados de sus flags; Mach-O devuelve los del segmento que contiene la dirección, si existe; otros formatos devuelven `None`.
+/// - Modifica: nada.
+/// - Puede pasar: `None` cuando no hay información uniforme o la dirección no cae en ningún segmento.
+/// - No puede pasar: panic; inventar permisos.
+/// - Invariante: no aplica.
 fn section_permissions(
     flags: SectionFlags,
     address: u64,
@@ -765,6 +969,7 @@ fn section_permissions(
     }
 }
 
+/// Consulta sin efecto: devuelve los permisos del primer segmento cuyo rango contiene la dirección, o `None`. Usa suma saturada para el final.
 fn find_macho_segment_permissions(
     address: u64,
     segments: &[(u64, u64, SectionPermissions)],
@@ -775,6 +980,7 @@ fn find_macho_segment_permissions(
         .map(|(_, _, permissions)| *permissions)
 }
 
+/// Consultas sin efecto sobre datos del parser: mapean a los tipos propios, sin panic. `import_version` solo devuelve versión para ELF. `export_target` conserva el destino real o `Unknown`.
 fn import_version(flags: ImportFlags<'_>) -> Option<String> {
     match flags {
         ImportFlags::Elf { version, .. } => {
@@ -784,6 +990,7 @@ fn import_version(flags: ImportFlags<'_>) -> Option<String> {
     }
 }
 
+/// Consultas sin efecto sobre datos del parser: mapean a los tipos propios, sin panic. `import_version` solo devuelve versión para ELF. `export_target` conserva el destino real o `Unknown`.
 fn export_target(target: ExportTarget<'_>) -> ExportTargetInfo {
     match target {
         ExportTarget::Address { address } => ExportTargetInfo::Address(address),
@@ -799,6 +1006,12 @@ fn export_target(target: ExportTarget<'_>) -> ExportTargetInfo {
     }
 }
 
+/// - Requiere: un objeto ya parseado y las tablas disponibles.
+/// - Asegura: calcula PIE, NX, canary, RELRO y símbolos; recolecta regiones ejecutables y WX respetando `max_segments`; guarda totales y flags de truncamiento.
+/// - Modifica: nada fuera del valor de retorno.
+/// - Puede pasar: devolver `Unknown` en canary si imports o exports no fueron solicitados; devolver `NotApplicable` donde el formato no aplica.
+/// - No puede pasar: panic; guardar más segmentos que el tope; nombrar una confianza que el formato no da.
+/// - Invariante: lo establece.
 fn detect_protections<'data, R: ReadRef<'data>>(
     object: &object::File<'data, R>,
     config: &HeadersConfig,
@@ -907,6 +1120,12 @@ fn detect_protections<'data, R: ReadRef<'data>>(
     protections
 }
 
+/// - Requiere: un ELF ya parseado.
+/// - Asegura: decide PIE por tipo de archivo, entrada e intérprete; NX por `PT_GNU_STACK`; RELRO por `PT_GNU_RELRO` y `BIND_NOW`, `DF_BIND_NOW` o `DF_1_NOW`.
+/// - Modifica: escribe en `protections`.
+/// - Puede pasar: dejar RELRO en `Unknown` si la tabla dinámica no se puede leer y hay indicios de dinámico; `NotApplicable` si no hay tabla dinámica.
+/// - No puede pasar: panic por una tabla mal formada; el parser devuelve error y se maneja.
+/// - Invariante: conserva los topes ya establecidos.
 fn apply_elf_protections<'data, Elf, R>(
     file: &ElfFile<'data, Elf, R>,
     protections: &mut Protections,
@@ -976,6 +1195,12 @@ fn apply_elf_protections<'data, Elf, R>(
     }
 }
 
+/// - Requiere: un PE o Mach-O ya parseado.
+/// - Asegura: completan PIE y NX con los flags del formato; RELRO queda `NotApplicable`.
+/// - Modifica: `protections`.
+/// - Puede pasar: `NotIndicated` cuando el flag no está declarado.
+/// - No puede pasar: panic.
+/// - Invariante: conserva el resto.
 fn apply_pe_protections<'data, Pe, R>(file: &PeFile<'data, Pe, R>, protections: &mut Protections)
 where
     Pe: ImageNtHeaders,
@@ -1004,6 +1229,12 @@ where
     protections.relro = RelroStatus::NotApplicable;
 }
 
+/// - Requiere: un PE o Mach-O ya parseado.
+/// - Asegura: completan PIE y NX con los flags del formato; RELRO queda `NotApplicable`.
+/// - Modifica: `protections`.
+/// - Puede pasar: `NotIndicated` cuando el flag no está declarado.
+/// - No puede pasar: panic.
+/// - Invariante: conserva el resto.
 fn apply_macho_protections<'data, Mach, R>(
     file: &MachOFile<'data, Mach, R>,
     protections: &mut Protections,
@@ -1039,6 +1270,7 @@ fn apply_macho_protections<'data, Mach, R>(
     protections.relro = RelroStatus::NotApplicable;
 }
 
+/// Consulta sin efecto: `ET_EXEC` da `Disabled`; `ET_DYN` con intérprete o entrada no nula da `Enabled`; `ET_DYN` sin ambos da `SharedLibrary`; relocatable o core dan `NotApplicable`; otro tipo da `Unknown`.
 fn elf_pie_status(
     file_type: object::elf::FileType,
     has_interpreter: bool,
@@ -1058,6 +1290,7 @@ fn elf_pie_status(
     }
 }
 
+/// Consulta sin efecto: si no aplica da `NotApplicable`; con pila ejecutable da `Disabled`; sin ejecución da `Enabled`; sin dato da `NotIndicated`.
 fn nx_status(stack_executable: Option<bool>, applicable: bool) -> NxStatus {
     if !applicable {
         return NxStatus::NotApplicable;
@@ -1069,6 +1302,7 @@ fn nx_status(stack_executable: Option<bool>, applicable: bool) -> NxStatus {
     }
 }
 
+/// Consulta sin efecto: sin tabla dinámica da `NotApplicable`; con RELRO y enlace inmediato da `Full`; con RELRO solo da `Partial`; sin RELRO da `None`.
 fn relro_status(has_relro: bool, bind_now: bool, has_dynamic: bool) -> RelroStatus {
     if !has_dynamic {
         return RelroStatus::NotApplicable;
@@ -1080,6 +1314,12 @@ fn relro_status(has_relro: bool, bind_now: bool, has_dynamic: bool) -> RelroStat
     }
 }
 
+/// - Requiere: el objeto y las tablas que se hayan cargado.
+/// - Asegura: devuelve `Present` si algún símbolo estático, dinámico, import o export coincide con un nombre de canary. Si no, devuelve `Unknown` cuando falta pedir imports o exports; devuelve `Absent` solo con alcance completo y alguna fuente observable; `Unknown` si no hay nada observable.
+/// - Modifica: nada.
+/// - Puede pasar: `Unknown` por alcance parcial aunque haya símbolos estáticos.
+/// - No puede pasar: `Absent` con imports o exports no solicitados.
+/// - Invariante: no aplica.
 fn canary_status<'data, R: ReadRef<'data>>(
     object: &object::File<'data, R>,
     imports: &[ImportInfo],
@@ -1113,6 +1353,7 @@ fn canary_status<'data, R: ReadRef<'data>>(
     }
 }
 
+/// Consulta sin efecto: `Present` si se encontró; si no, `Absent` si hay fuentes observables y `Unknown` si no.
 fn canary_status_from(found: bool, observable: bool) -> CanaryStatus {
     if found {
         CanaryStatus::Present
@@ -1123,6 +1364,7 @@ fn canary_status_from(found: bool, observable: bool) -> CanaryStatus {
     }
 }
 
+/// Consulta sin efecto: ignora guiones bajos iniciales y compara con nombres conocidos de canary. Es heurístico: un nombre sin prefijo también coincide.
 fn is_canary_name(name: &[u8]) -> bool {
     let mut name = name;
     while let Some(stripped) = name.strip_prefix(b"_") {
@@ -1139,6 +1381,7 @@ fn is_canary_name(name: &[u8]) -> bool {
     )
 }
 
+/// Consultas sin efecto: `NotStripped` si hay `.symtab` o símbolos; `Stripped` para formatos soportados sin símbolos; `Unknown` para formatos desconocidos.
 fn symbols_status<'data, R: ReadRef<'data>>(
     object: &object::File<'data, R>,
     sections: &[SectionInfo],
@@ -1150,6 +1393,7 @@ fn symbols_status<'data, R: ReadRef<'data>>(
     )
 }
 
+/// Consultas sin efecto: `NotStripped` si hay `.symtab` o símbolos; `Stripped` para formatos soportados sin símbolos; `Unknown` para formatos desconocidos.
 fn symbols_status_from(has_symtab: bool, has_symbols: bool, format: BinaryFormat) -> SymbolStatus {
     if has_symtab || has_symbols {
         return SymbolStatus::NotStripped;
@@ -1164,6 +1408,12 @@ fn symbols_status_from(has_symtab: bool, has_symbols: bool, format: BinaryFormat
     }
 }
 
+/// - Requiere: el objeto y la configuración.
+/// - Asegura: para ELF32 o ELF64 delega en `extract_elf_metadata`; para otros formatos devuelve `None`.
+/// - Modifica: el vector de advertencias.
+/// - Puede pasar: `None` si no es ELF.
+/// - No puede pasar: panic.
+/// - Invariante: no aplica.
 fn elf_metadata<'data, R: ReadRef<'data>>(
     object: &object::File<'data, R>,
     config: &HeadersConfig,
@@ -1176,6 +1426,12 @@ fn elf_metadata<'data, R: ReadRef<'data>>(
     }
 }
 
+/// - Requiere: un ELF ya parseado.
+/// - Asegura: lee el intérprete, hasta `max_needed_libraries` bibliotecas requeridas, el total de entradas, el soname y las advertencias acotadas por `max_warnings`.
+/// - Modifica: el vector de advertencias.
+/// - Puede pasar: advertencias por entradas ilegibles; truncamiento si hay más bibliotecas que el tope.
+/// - No puede pasar: panic por offsets inválidos; guardar más bibliotecas que el tope; superar el tope de advertencias más el resumen.
+/// - Invariante: lo establece en el valor de retorno.
 fn extract_elf_metadata<'data, Elf, R>(
     file: &ElfFile<'data, Elf, R>,
     config: &HeadersConfig,
@@ -1266,6 +1522,7 @@ where
     metadata
 }
 
+/// Consultas sin efecto sobre datos del parser: mapean a los tipos propios, sin panic. `import_version` solo devuelve versión para ELF. `export_target` conserva el destino real o `Unknown`.
 fn name_or_ordinal(name: NameOrOrdinal<&[u8]>) -> String {
     match name {
         NameOrOrdinal::Name(bytes) => String::from_utf8_lossy(bytes).into_owned(),
@@ -1273,6 +1530,7 @@ fn name_or_ordinal(name: NameOrOrdinal<&[u8]>) -> String {
     }
 }
 
+/// Consultas sin efecto: traducen valores del parser a los tipos o etiquetas del dominio. No fallan.
 fn endianness(value: ObjectEndianness) -> Endianness {
     match value {
         ObjectEndianness::Little => Endianness::Little,
@@ -1280,6 +1538,7 @@ fn endianness(value: ObjectEndianness) -> Endianness {
     }
 }
 
+/// Consultas sin efecto: traducen valores del parser a los tipos o etiquetas del dominio. No fallan.
 fn format_label(format: BinaryFormat) -> &'static str {
     match format {
         BinaryFormat::Coff => "COFF",
@@ -1292,6 +1551,7 @@ fn format_label(format: BinaryFormat) -> &'static str {
     }
 }
 
+/// Consultas sin efecto: traducen valores del parser a los tipos o etiquetas del dominio. No fallan.
 fn architecture_label(architecture: Architecture) -> String {
     match architecture {
         Architecture::Unknown => "Desconocida",
@@ -1315,6 +1575,7 @@ fn architecture_label(architecture: Architecture) -> String {
     .to_owned()
 }
 
+/// Consultas sin efecto: traducen valores del parser a los tipos o etiquetas del dominio. No fallan.
 fn object_kind_label(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Relocatable => "Objeto enlazable",
@@ -1325,6 +1586,7 @@ fn object_kind_label(kind: ObjectKind) -> &'static str {
     }
 }
 
+/// Consultas sin efecto: traducen valores del parser a los tipos o etiquetas del dominio. No fallan.
 fn section_kind_label(kind: SectionKind) -> &'static str {
     match kind {
         SectionKind::Unknown => "Desconocida",

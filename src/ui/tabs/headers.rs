@@ -12,6 +12,12 @@ const ROW_SPACING: f32 = 6.0;
 const CELL_PADDING: f32 = 4.0;
 const TABLE_MAX_HEIGHT: f32 = 260.0;
 
+/// - Requiere: nada.
+/// - Asegura: si hay reporte lo dibuja; si hay progreso lo muestra; si hay error lo muestra y distingue formato; si no, muestra el mensaje del estado.
+/// - Modifica: `ui_state` a través de los botones de carga.
+/// - Puede pasar: que un error de una carga bajo demanda conviva con un reporte anterior.
+/// - No puede pasar: leer la muestra; lanzar hilos.
+/// - Invariante: no aplica.
 pub fn show(
     ui: &mut egui::Ui,
     state: &AnalysisState,
@@ -69,6 +75,12 @@ pub fn show(
         });
 }
 
+/// - Requiere: `report.headers` es `Some`.
+/// - Asegura: dibuja advertencias, aviso de truncamiento, cabecera, tablas virtualizadas y protecciones; los botones solo reportan pedidos.
+/// - Modifica: `ui_state.headers_request` como mucho.
+/// - Puede pasar: que el aviso de error de carga aparezca arriba de las tablas.
+/// - No puede pasar: calcular entropía ni cabeceras.
+/// - Invariante: no aplica.
 fn show_headers(ui: &mut egui::Ui, report: &StaticReport, ui_state: &mut UiState) {
     let Some(headers) = &report.headers else {
         return;
@@ -279,6 +291,7 @@ fn show_headers(ui: &mut egui::Ui, report: &StaticReport, ui_state: &mut UiState
     show_protections(ui, &headers.protections);
 }
 
+/// Consulta sin efecto: “no solicitada” si no se pidió; si no, “X de Y” cuando hay total y “N” cuando no.
 fn table_title(
     name: &str,
     state: HeadersTableState,
@@ -294,6 +307,7 @@ fn table_title(
     }
 }
 
+/// Consulta sin efecto: traduce el estado a “No solicitada”, “Parcial” o “Completa”.
 fn table_state_label(state: HeadersTableState) -> &'static str {
     match state {
         HeadersTableState::NotRequested => "No solicitada",
@@ -302,6 +316,12 @@ fn table_state_label(state: HeadersTableState) -> &'static str {
     }
 }
 
+/// - Requiere: nada.
+/// - Asegura: muestra el estado y, si no está completa, un único botón: “Cargar” cuando no se pidió o “Ampliar límite” cuando es parcial. Al hacer clic guarda el pedido en `ui_state`.
+/// - Modifica: `ui_state.headers_request`.
+/// - Puede pasar: que el botón esté deshabilitado mientras hay un job en curso.
+/// - No puede pasar: lanzar el job por sí mismo.
+/// - Invariante: no aplica.
 fn table_controls(
     ui: &mut egui::Ui,
     state: HeadersTableState,
@@ -326,10 +346,17 @@ fn table_controls(
     ui.add_space(4.0);
 }
 
+// NO VERIFICADO: que el alto estimado de fila de las tablas virtualizadas coincida visualmente con el alto real de cada `Grid` en la pestaña Cabeceras.
 fn virtual_row_height(ui: &egui::Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Body) + CELL_PADDING + ROW_SPACING
 }
 
+/// - Requiere: un reporte con las tablas ya cargadas.
+/// - Asegura: dibujan encabezado fijo y filas con `show_rows`, usando `get` sobre el rango de filas y sobre cada elemento.
+/// - Modifica: nada.
+/// - Puede pasar: que el alto estimado de fila no coincida exactamente con el real y se vea un salto al hacer scroll.
+/// - No puede pasar: panic si el rango viniera fuera de límites; dibujar más filas que las existentes.
+/// - Invariante: no aplica.
 fn virtual_sections_table(ui: &mut egui::Ui, headers: &HeadersReport) {
     let widths = column_widths(ui.available_width(), 12.0, &[0.34, 0.26, 0.24, 0.16]);
 
@@ -408,6 +435,12 @@ fn virtual_sections_table(ui: &mut egui::Ui, headers: &HeadersReport) {
         );
 }
 
+/// - Requiere: un reporte con las tablas ya cargadas.
+/// - Asegura: dibujan encabezado fijo y filas con `show_rows`, usando `get` sobre el rango de filas y sobre cada elemento.
+/// - Modifica: nada.
+/// - Puede pasar: que el alto estimado de fila no coincida exactamente con el real y se vea un salto al hacer scroll.
+/// - No puede pasar: panic si el rango viniera fuera de límites; dibujar más filas que las existentes.
+/// - Invariante: no aplica.
 fn virtual_imports_table(ui: &mut egui::Ui, headers: &HeadersReport) {
     let widths = column_widths(ui.available_width(), 18.0, &[0.36, 0.64]);
 
@@ -475,6 +508,12 @@ fn virtual_imports_table(ui: &mut egui::Ui, headers: &HeadersReport) {
         );
 }
 
+/// - Requiere: un reporte con las tablas ya cargadas.
+/// - Asegura: dibujan encabezado fijo y filas con `show_rows`, usando `get` sobre el rango de filas y sobre cada elemento.
+/// - Modifica: nada.
+/// - Puede pasar: que el alto estimado de fila no coincida exactamente con el real y se vea un salto al hacer scroll.
+/// - No puede pasar: panic si el rango viniera fuera de límites; dibujar más filas que las existentes.
+/// - Invariante: no aplica.
 fn virtual_exports_table(ui: &mut egui::Ui, headers: &HeadersReport) {
     let widths = column_widths(ui.available_width(), 18.0, &[0.58, 0.42]);
 
@@ -531,6 +570,12 @@ fn virtual_exports_table(ui: &mut egui::Ui, headers: &HeadersReport) {
         );
 }
 
+/// - Requiere: nada.
+/// - Asegura: muestra PIE, NX, canary, RELRO, símbolos y regiones X/WX, con tooltips y resaltado WX.
+/// - Modifica: nada.
+/// - Puede pasar: que una región truncada se muestre como “X de Y segmentos”.
+/// - No puede pasar: panic.
+/// - Invariante: no aplica.
 fn show_protections(ui: &mut egui::Ui, protections: &Protections) {
     egui::CollapsingHeader::new("Protecciones del binario")
         .default_open(true)
@@ -625,6 +670,12 @@ fn protection_row(ui: &mut egui::Ui, widths: &[f32], label: &str, value: &str, t
     ui.end_row();
 }
 
+/// - Requiere: total mayor o igual que la cantidad de segmentos guardados.
+/// - Asegura: arma texto y tooltip; si está truncado, informa “X de Y segmentos”.
+/// - Modifica: nada.
+/// - Puede pasar: mostrar “Ninguna” cuando no hay nada y no hubo truncamiento.
+/// - No puede pasar: panic; mostrar “X de Y” si no hubo truncamiento.
+/// - Invariante: no aplica.
 fn region_summary(
     sections: &[String],
     segments: &[String],
@@ -673,6 +724,7 @@ fn region_summary(
     (text, details.join("\n"))
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn count_label(count: usize, singular: &str, plural: &str) -> String {
     if count == 1 {
         format!("1 {singular}")
@@ -681,6 +733,7 @@ fn count_label(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn pie_text(status: PieStatus) -> &'static str {
     match status {
         PieStatus::Enabled => "Habilitado (PIE)",
@@ -691,6 +744,7 @@ fn pie_text(status: PieStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn pie_tooltip(status: PieStatus) -> &'static str {
     match status {
         PieStatus::Enabled => "Ejecutable independiente de posición; puede cargarse con ASLR.",
@@ -705,6 +759,7 @@ fn pie_tooltip(status: PieStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn nx_text(status: NxStatus) -> &'static str {
     match status {
         NxStatus::Enabled => "Habilitado",
@@ -715,6 +770,7 @@ fn nx_text(status: NxStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn nx_tooltip(status: NxStatus) -> &'static str {
     match status {
         NxStatus::Enabled => "El binario declara pila/datos no ejecutables (NX/DEP).",
@@ -727,6 +783,7 @@ fn nx_tooltip(status: NxStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn canary_text(status: CanaryStatus) -> &'static str {
     match status {
         CanaryStatus::Present => "Presente",
@@ -735,6 +792,7 @@ fn canary_text(status: CanaryStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn canary_tooltip(status: CanaryStatus) -> &'static str {
     match status {
         CanaryStatus::Present => {
@@ -749,6 +807,7 @@ fn canary_tooltip(status: CanaryStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn relro_text(status: RelroStatus) -> &'static str {
     match status {
         RelroStatus::Full => "Full RELRO",
@@ -759,6 +818,7 @@ fn relro_text(status: RelroStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn relro_tooltip(status: RelroStatus) -> &'static str {
     match status {
         RelroStatus::Full => "Full RELRO: PT_GNU_RELRO y enlace inmediato (BIND_NOW).",
@@ -773,6 +833,7 @@ fn relro_tooltip(status: RelroStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn symbols_text(status: SymbolStatus) -> &'static str {
     match status {
         SymbolStatus::Stripped => "Stripped (sin tabla de símbolos)",
@@ -781,6 +842,7 @@ fn symbols_text(status: SymbolStatus) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn symbols_tooltip(status: SymbolStatus) -> &'static str {
     match status {
         SymbolStatus::Stripped => "No se encontró tabla de símbolos; el binario está stripped.",
@@ -815,6 +877,7 @@ fn show_required_libraries(ui: &mut egui::Ui, headers: &HeadersReport) {
     ui.add_space(4.0);
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn headers_stage_label(stage: HeadersStage) -> &'static str {
     match stage {
         HeadersStage::Opened => "cabeceras leídas",
@@ -825,6 +888,7 @@ fn headers_stage_label(stage: HeadersStage) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn permissions_text(permissions: Option<SectionPermissions>) -> (String, bool) {
     match permissions {
         Some(permissions) => (
@@ -840,6 +904,7 @@ fn permissions_text(permissions: Option<SectionPermissions>) -> (String, bool) {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn permissions_tooltip(permissions: Option<SectionPermissions>) -> String {
     match permissions {
         Some(permissions) if permissions.is_wx() => {
@@ -850,6 +915,7 @@ fn permissions_tooltip(permissions: Option<SectionPermissions>) -> String {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn export_target_text(target: &ExportTargetInfo) -> String {
     match target {
         ExportTargetInfo::Address(address) => format!("0x{address:x}"),
@@ -865,6 +931,7 @@ fn export_target_text(target: &ExportTargetInfo) -> String {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn export_target_tooltip(target: &ExportTargetInfo) -> String {
     match target {
         ExportTargetInfo::Address(address) => format!("Dirección de exportación: 0x{address:x}"),
@@ -887,6 +954,7 @@ fn export_target_tooltip(target: &ExportTargetInfo) -> String {
     }
 }
 
+/// Consulta sin efecto: traducen datos de dominio a texto de UI. `canary_text` devuelve “Desconocido” para `Unknown` y “No detectado” solo para `Absent`.
 fn endianness_label(endianness: Endianness) -> &'static str {
     match endianness {
         Endianness::Little => "little-endian",
@@ -894,11 +962,18 @@ fn endianness_label(endianness: Endianness) -> &'static str {
     }
 }
 
+/// Consulta sin efecto: reparte el ancho disponible menos el espaciado según las fracciones. No valida que las fracciones sumen uno.
 fn column_widths(available: f32, spacing_x: f32, fractions: &[f32]) -> Vec<f32> {
     let usable = (available - spacing_x * fractions.len() as f32).max(1.0);
     fractions.iter().map(|fraction| usable * fraction).collect()
 }
 
+/// - Requiere: nada.
+/// - Asegura: asigna una celda de ancho fijo y alto de texto más relleno, y dibuja la etiqueta truncada.
+/// - Modifica: el layout de la UI.
+/// - Puede pasar: que el texto se corte visualmente.
+/// - No puede pasar: panic.
+/// - Invariante: no aplica.
 fn cell(ui: &mut egui::Ui, width: f32, text: egui::RichText) -> egui::Response {
     let height = ui.text_style_height(&egui::TextStyle::Body) + CELL_PADDING;
     ui.allocate_ui_with_layout(

@@ -24,6 +24,10 @@ const MAX_STRING_LEN_LIMIT: usize = 1024 * 1024;
 const PROGRESS_INTERVAL_BYTES: u64 = 1024 * 1024;
 
 /// Codificación con la que se reconoció un string.
+///
+/// Qué representa: la codificación con la que se reconoció un string.
+///
+/// Variantes: `Ascii`, `Utf8`, `Utf16Le`, `Utf16Be`. No llevan datos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StringEncoding {
     Ascii,
@@ -33,6 +37,10 @@ pub enum StringEncoding {
 }
 
 /// Codificaciones habilitadas durante la extracción.
+///
+/// Qué representa: qué codificaciones se habilitan en la extracción.
+///
+/// Invariante de representación: los cuatro campos son independientes; todos en falso es un valor válido y produce un reporte vacío sin leer el archivo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodingSet {
     pub ascii: bool,
@@ -52,7 +60,15 @@ impl Default for EncodingSet {
     }
 }
 
+// DISCREPANCIA: src/static_analysis/strings.rs, StringsConfig.max_string_len documentado como “caracteres” y aplicado en bytes por ByteRun para ASCII y UTF-8. Para UTF-8 el texto conservado puede tener menos caracteres que el tope declarado.
 /// Límites explícitos del escaneo para acotar CPU y memoria.
+///
+/// Qué representa: límites y codificaciones de una extracción.
+///
+/// Invariante de representación:
+/// 1. Los valores por defecto son: mínimo 4, máximo 20000 strings, máximo 256 MiB escaneados, máximo 1024 caracteres por string y las cuatro codificaciones habilitadas.
+/// 2. `validate` exige mínimo mayor que cero, máximo de strings mayor que cero, máximo de longitud mayor o igual que el mínimo, máximo de longitud no mayor que 1 MiB, máximo de bytes mayor que cero.
+/// 3. `max_string_len` se documenta como caracteres, pero en los tramos de 8 bits se aplica en bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StringsConfig {
     /// Mínimo de caracteres para aceptar un string.
@@ -79,6 +95,12 @@ impl Default for StringsConfig {
 }
 
 impl StringsConfig {
+    /// - Requiere: nada.
+    /// - Asegura: devuelve `InvalidConfig` con un detalle si alguna de las relaciones anteriores falla.
+    /// - Modifica: nada.
+    /// - Puede pasar: error `InvalidConfig`.
+    /// - No puede pasar: panic.
+    /// - Invariante: no aplica.
     fn validate(&self) -> Result<(), StringsError> {
         if self.min_len == 0 {
             return Err(StringsError::InvalidConfig(String::from(
@@ -110,6 +132,10 @@ impl StringsConfig {
 }
 
 /// Categoría de triaje asignada a un string.
+///
+/// Qué representa: la categoría de una señal de triaje.
+///
+/// Variantes: `Url`, `Domain`, `Ipv4`, `Ipv6`, `WindowsPath`, `UnixPath`, `Command`, `SuspiciousApi`, `PdbPath`, `MutexOrPipe`, `RegistryKey`, `Service`, `EncodedData`. No llevan datos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriageCategory {
     Url,
@@ -128,6 +154,13 @@ pub enum TriageCategory {
 }
 
 /// Señal de triaje con una explicación breve de por qué se asignó.
+///
+/// Qué representa: una categoría de triaje con su explicación.
+///
+/// Invariante de representación:
+/// 1. `reason` no es vacío en las señales producidas por el clasificador.
+/// 2. Dentro de un mismo hallazgo no se repite la categoría.
+/// 3. Es una heurística: no afirma la presencia real de un IOC ni de una familia.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriageSignal {
     pub category: TriageCategory,
@@ -138,6 +171,16 @@ pub struct TriageSignal {
 ///
 /// `offset` y `length` son los de la primera aparición; `occurrences` cuenta
 /// las repeticiones exactas del mismo texto y codificación.
+///
+/// Qué representa: un string extraído con su ubicación y señales.
+///
+/// Invariante de representación:
+/// 1. `text` no es vacío y tiene como máximo `max_string_len` caracteres conservados.
+/// 2. `offset` y `length` son de la primera aparición; `occurrences` cuenta repeticiones exactas del mismo texto y codificación.
+/// 3. `occurrences` es al menos 1.
+/// 4. `length` es la cantidad de bytes consumidos en el archivo, que para UTF-16 puede duplicar la cantidad de caracteres.
+/// 5. `truncated` indica que `text` se cortó por el tope.
+/// 6. `signals` no repite categorías.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StringFinding {
     pub text: String,
@@ -149,7 +192,17 @@ pub struct StringFinding {
     pub signals: Vec<TriageSignal>,
 }
 
+// DISCREPANCIA: src/static_analysis/strings.rs, scan_reader y StringsReport.truncated. El truncamiento individual por max_string_len deja un aviso en warnings, pero no activa la bandera truncated. AGENTS.md, sección 3, pide que el reporte guarde el flag de truncamiento junto con el total.
 /// Resultado completo de una pasada de extracción.
+///
+/// Qué representa: el resultado completo de una extracción.
+///
+/// Invariante de representación:
+/// 1. `findings.len()` nunca supera `max_strings`.
+/// 2. `total_found` es mayor o igual que `findings.len()` y mayor o igual que la suma de apariciones conservadas, porque incluye coincidencias descartadas.
+/// 3. `bytes_scanned` nunca supera `max_bytes_scanned` ni el tamaño real leído.
+/// 4. `truncated` es verdadero si se alcanzó el tope de bytes, el de strings o el de ventanas equivalente; no refleja el truncamiento individual de un string por `max_string_len`.
+/// 5. `warnings` puede mencionar truncamiento individual aunque `truncated` sea falso.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StringsReport {
     pub findings: Vec<StringFinding>,
@@ -160,6 +213,10 @@ pub struct StringsReport {
 }
 
 /// Progreso acotado emitido durante el escaneo.
+///
+/// Qué representa: un avance acotado del job de strings.
+///
+/// Invariante de representación: `bytes_scanned` no decrece dentro de un mismo job y no supera el máximo configurado; `total_bytes` es el tamaño conocido al lanzar, si existe; `strings_found` es la cantidad de hallazgos únicos hasta ese momento.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StringsProgress {
     pub bytes_scanned: u64,
@@ -168,6 +225,12 @@ pub struct StringsProgress {
 }
 
 /// Eventos que el hilo de extracción envía a la UI.
+///
+/// Qué representa: lo que envía el job de strings.
+///
+/// Transiciones permitidas: varios `Progress` y luego exactamente un `Finished`.
+///
+/// Transiciones prohibidas: `Progress` después de `Finished`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StringsEvent {
     Progress(StringsProgress),
@@ -175,6 +238,14 @@ pub enum StringsEvent {
 }
 
 /// Error tipado de la extracción de strings.
+///
+/// Qué representa: error tipado de la extracción.
+///
+/// Variantes:
+/// - `Io`: error de entrada/salida con su clase y mensaje.
+/// - `InvalidConfig`: la configuración no cumple las relaciones exigidas.
+/// - `InvalidInput`: la ruta no es un archivo regular.
+/// - `WorkerStopped`: el canal se cerró sin resultado y sin cancelación.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StringsError {
     Io {
@@ -187,6 +258,12 @@ pub enum StringsError {
 }
 
 impl StringsError {
+    /// - Requiere: nada.
+    /// - Asegura: conserva clase y mensaje del error.
+    /// - Modifica: nada.
+    /// - Puede pasar: nada más.
+    /// - No puede pasar: panic.
+    /// - Invariante: no aplica.
     fn io(error: io::Error) -> Self {
         Self::Io {
             kind: error.kind(),
@@ -196,6 +273,7 @@ impl StringsError {
 }
 
 impl fmt::Display for StringsError {
+    /// Consulta sin efecto: describe la variante.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StringsError::Io { kind, message } => {
@@ -213,6 +291,14 @@ impl fmt::Display for StringsError {
 impl std::error::Error for StringsError {}
 
 /// Trabajo de extracción de strings en un hilo aparte.
+///
+/// Qué representa: la extracción en background y su canal de eventos.
+///
+/// Invariante de representación:
+/// 1. El receptor vive en el job; el emisor se mueve al worker.
+/// 2. `generation` es fija desde el lanzamiento.
+/// 3. La bandera de cancelación es compartida.
+/// 4. `finished` se activa al consumir `Finished` o al detectar desconexión.
 pub struct StringsJob {
     cancelled: Arc<AtomicBool>,
     generation: u64,
@@ -222,6 +308,12 @@ pub struct StringsJob {
 
 impl StringsJob {
     /// Valida el archivo y lanza la extracción en un hilo aparte.
+    /// - Requiere: ruta existente, regular y legible; configuración válida.
+    /// - Asegura: valida configuración y archivo, y lanza el hilo.
+    /// - Modifica: crea hilo y canal.
+    /// - Puede pasar: error de configuración, de I/O o de entrada.
+    /// - No puede pasar: panic; escribir en la muestra.
+    /// - Invariante: lo establece.
     pub fn spawn(
         path: &Path,
         config: StringsConfig,
@@ -268,16 +360,19 @@ impl StringsJob {
     }
 
     /// Generación con la que se lanzó el trabajo; permite descartar resultados viejos.
+    /// Mismo contrato que en HeadersJob: la generación se consulta, la cancelación es cooperativa, poll no bloquea y devuelve None tras Finished, y Drop cancela sin esperar al hilo. poll puede devolver Finished con WorkerStopped si el canal se cerró sin resultado y no hubo cancelación.
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Señala al hilo de extracción que se detenga cooperativamente.
+    /// Mismo contrato que en HeadersJob: la generación se consulta, la cancelación es cooperativa, poll no bloquea y devuelve None tras Finished, y Drop cancela sin esperar al hilo. poll puede devolver Finished con WorkerStopped si el canal se cerró sin resultado y no hubo cancelación.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
     /// Consulta el próximo evento sin bloquear.
+    /// Mismo contrato que en HeadersJob: la generación se consulta, la cancelación es cooperativa, poll no bloquea y devuelve None tras Finished, y Drop cancela sin esperar al hilo. poll puede devolver Finished con WorkerStopped si el canal se cerró sin resultado y no hubo cancelación.
     pub fn poll(&mut self) -> Option<StringsEvent> {
         if self.finished {
             return None;
@@ -303,11 +398,19 @@ impl StringsJob {
 }
 
 impl Drop for StringsJob {
+    /// Mismo contrato que en HeadersJob: la generación se consulta, la cancelación es cooperativa, poll no bloquea y devuelve None tras Finished, y Drop cancela sin esperar al hilo. poll puede devolver Finished con WorkerStopped si el canal se cerró sin resultado y no hubo cancelación.
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
+/// Qué representa: el acumulador de hallazgos con deduplicación y tope durante un escaneo.
+///
+/// Invariante de representación:
+/// 1. `findings.len()` nunca supera el tope de la configuración.
+/// 2. Cada texto y codificación aparece una sola vez en `findings`; `index` mapea esa clave a su posición.
+/// 3. `total_found` cuenta todos los intentos, incluidos los descartados por tope.
+/// 4. `truncated` es verdadero si se descartó al menos una coincidencia nueva por tope.
 struct FindingSink<'config> {
     config: &'config StringsConfig,
     findings: Vec<StringFinding>,
@@ -327,6 +430,12 @@ impl<'config> FindingSink<'config> {
         }
     }
 
+    /// - Requiere: un texto no vacío.
+    /// - Asegura: incrementa el total; si la clave ya existe, incrementa sus apariciones; si no, y hay lugar, clasifica y guarda el hallazgo; si no hay lugar, marca truncamiento.
+    /// - Modifica: el acumulador.
+    /// - Puede pasar: descartar el hallazgo por tope.
+    /// - No puede pasar: superar el tope; panic.
+    /// - Invariante: lo conserva.
     fn push(
         &mut self,
         encoding: StringEncoding,
@@ -366,12 +475,20 @@ impl<'config> FindingSink<'config> {
         }
     }
 
+    /// Consulta sin efecto: verdadero si se alcanzó el tope.
     fn is_full(&self) -> bool {
         self.findings.len() >= self.config.max_strings
     }
 }
 
 /// Acumula un tramo de bytes consecutivos (ASCII o candidato a UTF-8).
+///
+/// Qué representa: un tramo en curso de bytes consecutivos aceptados para ASCII o UTF-8.
+///
+/// Invariante de representación:
+/// 1. `bytes.len()` nunca supera el máximo de la configuración.
+/// 2. `start` es el offset del primer byte del tramo en curso.
+/// 3. `truncated` es verdadero si se descartaron bytes por el tope.
 #[derive(Default)]
 struct ByteRun {
     bytes: Vec<u8>,
@@ -380,6 +497,12 @@ struct ByteRun {
 }
 
 impl ByteRun {
+    /// - Requiere: `base` es el offset absoluto del primer byte de `data`.
+    /// - Asegura: extiende el tramo con cada byte aceptado y lo cierra al primer byte no aceptado; respeta el tope.
+    /// - Modifica: el tramo y el acumulador.
+    /// - Puede pasar: truncar el texto si supera el máximo.
+    /// - No puede pasar: panic; guardar más bytes que el tope.
+    /// - Invariante: lo conserva.
     fn feed(
         &mut self,
         data: &[u8],
@@ -406,6 +529,12 @@ impl ByteRun {
         }
     }
 
+    /// - Requiere: nada.
+    /// - Asegura: cierra el tramo. Para ASCII emite si alcanza el mínimo; para UTF-8 emite solo si es UTF-8 válido, no es puramente ASCII y alcanza el mínimo.
+    /// - Modifica: vacía el tramo.
+    /// - Puede pasar: descartar texto inválido o demasiado corto.
+    /// - No puede pasar: panic por bytes inválidos.
+    /// - Invariante: lo establece al vaciar.
     fn flush(
         &mut self,
         encoding: StringEncoding,
@@ -440,14 +569,17 @@ impl ByteRun {
     }
 }
 
+/// Consultas sin efecto: predicados y decodificaciones de bytes. `valid_utf8_prefix` devuelve el prefijo válido de un tramo; nunca falla con bytes inválidos.
 fn ascii_printable(byte: u8) -> bool {
     byte.is_ascii_graphic() || byte == b' '
 }
 
+/// Consultas sin efecto: predicados y decodificaciones de bytes. `valid_utf8_prefix` devuelve el prefijo válido de un tramo; nunca falla con bytes inválidos.
 fn utf8_candidate(byte: u8) -> bool {
     byte >= 0x20 && byte != 0x7F
 }
 
+/// Consultas sin efecto: predicados y decodificaciones de bytes. `valid_utf8_prefix` devuelve el prefijo válido de un tramo; nunca falla con bytes inválidos.
 fn valid_utf8_prefix(bytes: &[u8]) -> Option<&str> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Some(text),
@@ -456,6 +588,15 @@ fn valid_utf8_prefix(bytes: &[u8]) -> Option<&str> {
 }
 
 /// Acumula pares de bytes decodificados como UTF-16.
+///
+/// Qué representa: un tramo en curso decodificado como UTF-16 en un orden de bytes.
+///
+/// Invariante de representación:
+/// 1. `text` tiene como máximo `max_string_len` caracteres conservados.
+/// 2. `total_units` cuenta todas las unidades del tramo; `ascii_units`, las menores que 128.
+/// 3. `byte_len` es par y cuenta bytes consumidos.
+/// 4. `dangling` guarda a lo sumo un byte pendiente de par.
+/// 5. `start` es el offset del primer par del tramo.
 #[derive(Default)]
 struct Utf16Run {
     text: String,
@@ -469,6 +610,12 @@ struct Utf16Run {
 }
 
 impl Utf16Run {
+    /// - Requiere: `base` es el offset absoluto del primer byte de `data` y es contiguo con el bloque anterior.
+    /// - Asegura: procesa pares completos, conserva un byte pendiente y cierra el tramo ante una unidad no imprimible.
+    /// - Modifica: el tramo y el acumulador.
+    /// - Puede pasar: truncar el texto por el tope.
+    /// - No puede pasar: panic por un byte suelto; inventar texto con un par incompleto.
+    /// - Invariante: lo conserva.
     fn feed(
         &mut self,
         data: &[u8],
@@ -506,6 +653,12 @@ impl Utf16Run {
         }
     }
 
+    /// - Requiere: nada.
+    /// - Asegura: agrega el carácter si es imprimible y no es BOM; actualiza contadores; cierra el tramo si no es imprimible.
+    /// - Modifica: el tramo.
+    /// - Puede pasar: truncar si se alcanzó el máximo.
+    /// - No puede pasar: panic.
+    /// - Invariante: no aplica.
     fn push_unit(
         &mut self,
         unit: u16,
@@ -538,6 +691,12 @@ impl Utf16Run {
         }
     }
 
+    /// - Requiere: nada.
+    /// - Asegura: emite solo si el tramo tiene al menos el mínimo de unidades y la mayoría son ASCII; si no, lo descarta.
+    /// - Modifica: vacía el tramo y reinicia contadores.
+    /// - Puede pasar: descartar texto UTF-16 mayormente no ASCII.
+    /// - No puede pasar: panic.
+    /// - Invariante: lo establece.
     fn flush(
         &mut self,
         encoding: StringEncoding,
@@ -572,6 +731,7 @@ impl Utf16Run {
     }
 }
 
+/// Consultas sin efecto: predicados y decodificaciones de bytes. `valid_utf8_prefix` devuelve el prefijo válido de un tramo; nunca falla con bytes inválidos.
 fn utf16_unit(first: u8, second: u8, little_endian: bool) -> u16 {
     if little_endian {
         u16::from_le_bytes([first, second])
@@ -580,6 +740,9 @@ fn utf16_unit(first: u8, second: u8, little_endian: bool) -> u16 {
     }
 }
 
+/// Qué representa: el conjunto de los cuatro scanners que conservan estado entre bloques.
+///
+/// Invariante de representación: cada scanner mantiene su propio tramo; los bloques se pasan siempre contiguos y en orden.
 struct Scanners {
     ascii: ByteRun,
     utf8: ByteRun,
@@ -597,6 +760,12 @@ impl Scanners {
         }
     }
 
+    /// - Requiere: `base` contiguo con lo anterior.
+    /// - Asegura: alimenta solo los scanners habilitados.
+    /// - Modifica: los scanners y el acumulador.
+    /// - Puede pasar: nada más.
+    /// - No puede pasar: panic.
+    /// - Invariante: lo conserva.
     fn feed(&mut self, data: &[u8], base: u64, config: &StringsConfig, sink: &mut FindingSink<'_>) {
         if config.encodings.ascii {
             self.ascii.feed(
@@ -628,6 +797,12 @@ impl Scanners {
         }
     }
 
+    /// - Requiere: nada.
+    /// - Asegura: cierra los cuatro tramos al final del archivo.
+    /// - Modifica: los scanners y el acumulador.
+    /// - Puede pasar: descartar un byte UTF-16 pendiente.
+    /// - No puede pasar: panic.
+    /// - Invariante: lo establece.
     fn finish(&mut self, config: &StringsConfig, sink: &mut FindingSink<'_>) {
         self.ascii.flush(StringEncoding::Ascii, config, sink);
         self.utf8.flush(StringEncoding::Utf8, config, sink);
@@ -636,6 +811,12 @@ impl Scanners {
     }
 }
 
+/// - Requiere: configuración válida; `chunk_size` positivo (se acota entre 2 y 1 MiB); `expected_len` es el tamaño del archivo si se conoce.
+/// - Asegura: lee en bloques, alimenta los scanners, respeta `max_bytes_scanned` y `max_strings`, emite progreso cada 1 MiB aproximadamente, y devuelve un reporte con totales y flags.
+/// - Modifica: consume el lector y llama al callback.
+/// - Puede pasar: devolver `Ok(None)` si se cancela o el callback devuelve falso; devolver error de I/O del lector; marcar truncamiento por límites.
+/// - No puede pasar: panic; cargar el archivo entero en memoria; superar los topes de hallazgos.
+/// - Invariante: lo establece en el reporte.
 fn scan_reader<R: Read>(
     mut reader: R,
     config: &StringsConfig,
@@ -750,12 +931,19 @@ fn scan_reader<R: Read>(
     }))
 }
 
+/// Consulta sin efecto: agrega la señal solo si esa categoría no está.
 fn push_signal(signals: &mut Vec<TriageSignal>, category: TriageCategory, reason: &'static str) {
     if !signals.iter().any(|signal| signal.category == category) {
         signals.push(TriageSignal { category, reason });
     }
 }
 
+/// - Requiere: nada.
+/// - Asegura: devuelve señales sin categorías repetidas para URL, dominio, IP, rutas, comando, API, PDB, mutex o pipe, registro, servicio y datos codificados; usa heurísticas explicables.
+/// - Modifica: nada.
+/// - Puede pasar: clasificar un texto ambiguo como dominio o comando; no clasificar algo real por ser conservador.
+/// - No puede pasar: panic; devolver una señal sin razón.
+/// - Invariante: no aplica.
 fn classify(text: &str) -> Vec<TriageSignal> {
     let mut signals = Vec::new();
     let trimmed = text.trim();
@@ -846,6 +1034,7 @@ fn classify(text: &str) -> Vec<TriageSignal> {
     signals
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_url(lower: &str) -> bool {
     [
         "http://", "https://", "ftp://", "ftps://", "ws://", "wss://", "file://", "tcp://",
@@ -855,6 +1044,7 @@ fn is_url(lower: &str) -> bool {
     .any(|scheme| lower.starts_with(scheme))
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn looks_like_domain(text: &str) -> bool {
     if text.len() > 253
         || text.contains(char::is_whitespace)
@@ -881,6 +1071,7 @@ fn looks_like_domain(text: &str) -> bool {
     }) && text.contains('.')
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_windows_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     if text.starts_with("\\\\") {
@@ -899,6 +1090,7 @@ fn is_windows_path(text: &str) -> bool {
         || text.contains("\\System32\\")
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_unix_path(text: &str) -> bool {
     if text.contains("://") || text.starts_with("//") {
         return false;
@@ -910,6 +1102,7 @@ fn is_unix_path(text: &str) -> bool {
     !rest.is_empty() && !rest.starts_with(char::is_whitespace) && text.matches('/').count() >= 2
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_registry_key(lower: &str) -> bool {
     lower.starts_with("hkey_")
         || lower.starts_with("hklm\\")
@@ -919,6 +1112,7 @@ fn is_registry_key(lower: &str) -> bool {
         || lower.contains("\\currentversion\\run")
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_mutex_or_pipe(lower: &str) -> bool {
     lower.contains("\\pipe\\")
         || lower.starts_with("global\\")
@@ -926,6 +1120,7 @@ fn is_mutex_or_pipe(lower: &str) -> bool {
         || lower.contains("mutex")
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_service_reference(lower: &str) -> bool {
     lower.starts_with("sc create")
         || lower.starts_with("sc.exe create")
@@ -1003,6 +1198,7 @@ const COMMAND_NAMES: &[&str] = &[
     "openssl",
 ];
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn command_reason(lower: &str) -> Option<&'static str> {
     let mut tokens = lower.split_whitespace();
     let first = tokens.next()?;
@@ -1092,11 +1288,13 @@ const SUSPICIOUS_APIS: &[&str] = &[
     "startservicew",
 ];
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_suspicious_api(text: &str) -> bool {
     let name = normalize_symbol(text);
     SUSPICIOUS_APIS.contains(&name.as_str())
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn normalize_symbol(text: &str) -> String {
     let trimmed = text.trim();
     let trimmed = trimmed.trim_start_matches('_');
@@ -1105,6 +1303,7 @@ fn normalize_symbol(text: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn encoded_reason(text: &str, lower: &str) -> Option<&'static str> {
     if lower.starts_with("eyj") && text.matches('.').count() == 2 {
         return Some("Parece un JWT");
@@ -1118,12 +1317,14 @@ fn encoded_reason(text: &str, lower: &str) -> Option<&'static str> {
     None
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_hex_token(text: &str) -> bool {
     text.len() >= 32
         && text.len().is_multiple_of(2)
         && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Consultas sin efecto: aplican heurísticas de texto sobre datos de la muestra. Nunca ejecutan ni abren nada. Pueden dar falsos positivos y falsos negativos, por diseño.
 fn is_base64_like(text: &str) -> bool {
     if text.len() < 20
         || !text.len().is_multiple_of(4)

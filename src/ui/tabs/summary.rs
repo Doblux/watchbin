@@ -7,6 +7,12 @@ const HEADING_GAP: f32 = 6.0;
 const BLOCK_GAP: f32 = 8.0;
 const URL_PREVIEW_CHARS: usize = 50;
 
+/// - Requiere: nada.
+/// - Asegura: dibuja información del archivo, hashes, enlaces externos y hallazgos; muestra mensajes de avance o vacío según el estado.
+/// - Modifica: nada.
+/// - Puede pasar: que la sección de hallazgos muestre el mensaje de pendiente porque `findings` está vacío.
+/// - No puede pasar: panic; abrir enlaces automáticamente.
+/// - Invariante: no aplica.
 pub fn show(ui: &mut egui::Ui, state: &AnalysisState, report: &StaticReport, has_path: bool) {
     egui::ScrollArea::vertical()
         .id_salt("summary_scroll")
@@ -128,6 +134,12 @@ fn lookup_link_row(ui: &mut egui::Ui, link: &LookupLink) {
 }
 
 /// Recorta la URL para mostrarla en una fila sin perder el enlace completo.
+/// - Requiere: nada.
+/// - Asegura: devuelve la URL intacta si tiene 50 caracteres o menos; si no, 49 caracteres más puntos suspensivos.
+/// - Modifica: nada.
+/// - Puede pasar: recortar una URL larga.
+/// - No puede pasar: panic; devolver más de 50 caracteres.
+/// - Invariante: no aplica.
 fn url_preview(url: &str) -> String {
     if url.chars().count() <= URL_PREVIEW_CHARS {
         return url.to_owned();

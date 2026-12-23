@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
+/// Qué representa: los tres hashes calculados, en hexadecimal.
+///
+/// Invariante de representación:
+/// 1. Por sí mismo no garantiza longitud ni contenido hexadecimal; puede construirse con cualquier texto.
+/// 2. Los consumidores que necesitan un hash válido (por ejemplo `build_lookup_links`) lo validan antes de usarlo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileHashes {
     pub sha256: String,
@@ -17,12 +22,22 @@ pub struct FileHashes {
     pub md5: String,
 }
 
+/// Qué representa: hashes más la cantidad de bytes procesados.
+///
+/// Invariante de representación:
+/// 1. `bytes_processed` cuenta los bytes efectivamente leídos; no garantiza ser igual al tamaño de metadata si el archivo cambia durante la lectura.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashOutcome {
     pub hashes: FileHashes,
     pub bytes_processed: u64,
 }
 
+/// Qué representa: el cálculo de hashes en background y el canal por el que entrega su único resultado.
+///
+/// Invariante de representación:
+/// 1. El receptor del canal vive en el job; el emisor se mueve al hilo worker.
+/// 2. El worker envía exactamente un mensaje y luego suelta el emisor.
+/// 3. La bandera de cancelación es compartida con el worker mediante `Arc<AtomicBool>`.
 pub struct HashJob {
     cancelled: Arc<AtomicBool>,
     receiver: Receiver<io::Result<Option<HashOutcome>>>,
@@ -30,6 +45,12 @@ pub struct HashJob {
 
 impl HashJob {
     /// Valida el archivo y lanza el cálculo de hashes en un hilo aparte.
+    /// - Requiere: `path` existente, regular y legible.
+    /// - Asegura: abre el archivo en solo lectura, valida que sea archivo regular y lanza el hilo.
+    /// - Modifica: crea el hilo y el canal.
+    /// - Puede pasar: devolver error de I/O si no existe, no es regular o no se puede abrir.
+    /// - No puede pasar: panic; escribir en la muestra.
+    /// - Invariante: lo establece.
     pub fn spawn(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         if !file.metadata()?.is_file() {
@@ -54,12 +75,25 @@ impl HashJob {
     }
 
     /// Señala al hilo de hashing que se detenga cooperativamente.
+    /// - Requiere: nada.
+    /// - Asegura: marca la bandera para que el worker corte en el próximo bloque.
+    /// - Modifica: la bandera atómica.
+    /// - Puede pasar: que el worker termine igual un bloque ya empezado.
+    /// - No puede pasar: matar el hilo.
+    /// - Invariante: lo conserva.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
+    // DISCREPANCIA: src/static_analysis/hash.rs, HashJob::poll. No hay bandera de finalización: después de consumir el único resultado, un segundo llamado puede devolver un error espurio de “hilo de hashing terminó sin resultado” al ver el canal desconectado. AGENTS.md, sección 6, espera el patrón de jobs con poll no bloqueante; los otros tres jobs sí tienen la bandera.
     /// Consulta si el trabajo terminó sin bloquear.
     /// Devuelve `None` mientras siga pendiente o haya sido cancelado.
+    /// - Requiere: nada.
+    /// - Asegura: consulta el canal sin bloquear. Devuelve el resultado cuando está, `None` mientras no haya nada o si el job fue cancelado.
+    /// - Modifica: consume un mensaje del canal.
+    /// - Puede pasar: que un segundo llamado después de consumir el resultado devuelva un error espurio de “hilo terminó sin resultado”, porque no hay bandera de finalización.
+    /// - No puede pasar: bloquear.
+    /// - Invariante: no aplica.
     pub fn poll(&self) -> Option<io::Result<HashOutcome>> {
         match self.receiver.try_recv() {
             Ok(Ok(Some(outcome))) => Some(Ok(outcome)),
@@ -80,11 +114,23 @@ impl HashJob {
 }
 
 impl Drop for HashJob {
+    /// - Requiere: nada.
+    /// - Asegura: llama a `cancel()`.
+    /// - Modifica: la bandera.
+    /// - Puede pasar: que el hilo siga vivo hasta su próximo chequeo.
+    /// - No puede pasar: esperar al hilo.
+    /// - Invariante: lo conserva.
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
+/// - Requiere: un lector cualquiera y una bandera válida.
+/// - Asegura: lee hasta fin de archivo o cancelación; si se cancela devuelve `Ok(None)`; si termina devuelve los tres hashes y el conteo de bytes.
+/// - Modifica: consume el lector y actualiza los hashers.
+/// - Puede pasar: propagar un error de lectura; devolver `None` si la bandera ya estaba activa.
+/// - No puede pasar: panic por contenido del lector.
+/// - Invariante: no aplica.
 fn compute_hashes_reader<R: Read>(
     mut reader: R,
     cancelled: &AtomicBool,
@@ -124,6 +170,7 @@ fn compute_hashes_reader<R: Read>(
     }))
 }
 
+/// Consulta sin efecto: devuelve el texto hexadecimal en minúsculas de la longitud doble de la entrada.
 fn to_hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
